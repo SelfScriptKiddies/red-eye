@@ -1,15 +1,19 @@
 import './AiPage.css';
-import { JevColumn } from './JevColumn';
+import { NotImplemented } from '../../components/NotImplemented';
+import { AiColumn } from './AiColumn';
 import { McpColumn } from './McpColumn';
-import { SocColumn } from './SocColumn';
 
 export function AiPage() {
     return (
         <div className="AiPage">
             <div className="ai-columns">
                 <McpColumn />
-                <JevColumn />
-                <SocColumn />
+                <AiColumn title="JEV">
+                    <NotImplemented />
+                </AiColumn>
+                <AiColumn title="Авто-триаж">
+                    <NotImplemented />
+                </AiColumn>
             </div>
         </div>
     );
