@@ -1,8 +1,15 @@
 import { ReactNode } from 'react';
 
-export function AiColumn({ title, action, children }: { title: string; action?: ReactNode; children: ReactNode }) {
+type AiColumnProps = {
+    title: string;
+    action?: ReactNode;
+    disabled?: boolean;
+    children: ReactNode;
+};
+
+export function AiColumn({ title, action, disabled = false, children }: AiColumnProps) {
     return (
-        <section className="ai-col" aria-label={title}>
+        <section className={disabled ? 'ai-col ai-col--disabled' : 'ai-col'} aria-label={title}>
             <div className="ai-col-header">
                 <h2>{title}</h2>
                 {action}

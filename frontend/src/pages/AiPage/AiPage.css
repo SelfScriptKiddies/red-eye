@@ -82,6 +82,22 @@
     border-right: none;
 }
 
+/* Matches the focus rules above so a disabled column stays neutral in the red state. */
+.ai-col--disabled,
+#root:has(div.eye__apple__focus) .ai-col--disabled {
+    background-color: var(--re-bg-input);
+    border-right-color: var(--re-border);
+}
+
+.ai-col--disabled .ai-col-header,
+#root:has(div.eye__apple__focus) .ai-col--disabled .ai-col-header {
+    border-bottom-color: var(--re-border);
+}
+
+.ai-col--disabled .ai-col-header h2 {
+    color: var(--re-text-muted);
+}
+
 #root:has(div.AiPage) {
     height: 100vh;
 }
@@ -106,6 +122,10 @@
 
     .ai-col:last-child {
         border-bottom: none;
+    }
+
+    .ai-col--disabled {
+        border-bottom-color: var(--re-border);
     }
 }
 

@@ -6,23 +6,38 @@ const STUB_TEXT = 'Not implemented yet...';
 
 const text = (html: string) => html.replace(/<[^>]+>/g, '');
 
-function column(html: string, title: string): string {
-    const start = html.indexOf(`<section class="ai-col" aria-label="${title}">`);
-    expect(start, `no column titled ${title}`).toBeGreaterThanOrEqual(0);
-    return html.slice(start, html.indexOf('</section>', start));
+type Column = { title: string; className: string; body: string };
+
+function columns(html: string): Column[] {
+    return [...html.matchAll(/<section class="([^"]*)" aria-label="([^"]*)">/g)].map(match => {
+        const start = match.index ?? 0;
+        return { title: match[2], className: match[1], body: html.slice(start, html.indexOf('</section>', start)) };
+    });
+}
+
+function column(html: string, title: string): Column {
+    const found = columns(html).find(item => item.title === title);
+    if (!found) throw new Error(`no column titled ${title}`);
+    return found;
 }
 
 describe('AiPage', () => {
     const html = () => renderToStaticMarkup(<AiPage />);
 
     it('keeps the MCP, JEV and auto-triage columns in that order', () => {
-        const positions = ['MCP', 'JEV', 'Авто-триаж'].map(title => html().indexOf(`aria-label="${title}">`));
-        expect(positions.every(position => position >= 0)).toBe(true);
-        expect([...positions].sort((a, b) => a - b)).toEqual(positions);
+        expect(columns(html()).map(item => item.title)).toEqual(['MCP', 'JEV', 'Авто-триаж']);
+    });
+
+    it('marks only the JEV and auto-triage columns as disabled', () => {
+        expect(columns(html()).map(({ title, className }) => [title, className])).toEqual([
+            ['MCP', 'ai-col'],
+            ['JEV', 'ai-col ai-col--disabled'],
+            ['Авто-триаж', 'ai-col ai-col--disabled'],
+        ]);
     });
 
     it('leaves the MCP column live', () => {
-        const mcp = column(html(), 'MCP');
+        const mcp = column(html(), 'MCP').body;
         expect(mcp).toContain('<h2>MCP</h2>');
         expect(mcp).toContain('+ Токен');
         expect(mcp).not.toContain(STUB_TEXT);
@@ -30,7 +45,7 @@ describe('AiPage', () => {
     });
 
     describe.each(['JEV', 'Авто-триаж'])('%s column', title => {
-        const stub = () => column(html(), title);
+        const stub = () => column(html(), title).body;
 
         it('keeps its title and shows the stub as its whole body', () => {
             const body = stub();

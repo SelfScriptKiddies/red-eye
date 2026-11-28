@@ -8,10 +8,10 @@ export function AiPage() {
         <div className="AiPage">
             <div className="ai-columns">
                 <McpColumn />
-                <AiColumn title="JEV">
+                <AiColumn title="JEV" disabled>
                     <NotImplemented />
                 </AiColumn>
-                <AiColumn title="Авто-триаж">
+                <AiColumn title="Авто-триаж" disabled>
                     <NotImplemented />
                 </AiColumn>
             </div>
