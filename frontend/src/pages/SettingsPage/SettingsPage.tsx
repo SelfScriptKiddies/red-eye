@@ -1,13 +1,15 @@
 import './SettingsPage.css'
 import { useState, useEffect } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { AgentContainerInfo, AgentListItem, apiFetch, copyText, fetchAgentContainers, fetchFavoriteUsage, FavoriteUsage } from '../../lib/api';
+// TODO: commented as unimplemented, work on this later
+import { AgentContainerInfo, AgentListItem, apiFetch, /* copyText, */ fetchAgentContainers, fetchFavoriteUsage, FavoriteUsage } from '../../lib/api';
 import { capacityPercent, formatBytes } from '../../lib/favoriteRetention';
+// TODO: commented as unimplemented, work on this later
 import {
-    buildSanityCheck,
-    buildStreamsScopeLink,
-    expressionUsesPayload,
-    filterInspectsPayload,
+    // buildSanityCheck,
+    // buildStreamsScopeLink,
+    // expressionUsesPayload,
+    // filterInspectsPayload,
     validateFilterForm,
 } from '../../lib/filterSanity';
 import { usePages } from '../../PagesProvider';
@@ -356,11 +358,12 @@ export function SettingsPage() {
     const [activeBlocks, setActiveBlocks] = useState<ActiveBlock[]>([]);
     const [filterEvents, setFilterEvents] = useState<FilterEventRow[]>([]);
     // Sanity check state (test payload + generated curl)
-    const [sanitySample, setSanitySample] = useState('');
-    const [sanityHost, setSanityHost] = useState('');
-    const [sanityServiceId, setSanityServiceId] = useState('');
-    const [sanityAgentId, setSanityAgentId] = useState('');
-    const [sanityResult, setSanityResult] = useState<{ curl: string; resultLink: string; nonce: string } | null>(null);
+    // TODO: commented as unimplemented, work on this later
+    // const [sanitySample, setSanitySample] = useState('');
+    // const [sanityHost, setSanityHost] = useState('');
+    // const [sanityServiceId, setSanityServiceId] = useState('');
+    // const [sanityAgentId, setSanityAgentId] = useState('');
+    // const [sanityResult, setSanityResult] = useState<{ curl: string; resultLink: string; nonce: string } | null>(null);
 
     // "Add by container" state
     const [containerModalOpen, setContainerModalOpen] = useState(false);
@@ -733,15 +736,17 @@ export function SettingsPage() {
 
     const openFilterModal = (filter?: Filter) => {
         setFilterError(null);
-        setSanityResult(null);
-        setSanitySample('');
+        // TODO: commented as unimplemented, work on this later
+        // setSanityResult(null);
+        // setSanitySample('');
         if (filter) {
             setEditingFilter(filter);
             setFilterForm({ ...emptyFilter(), ...filter });
             // Substring matchers prefill the sanity sample from the pattern.
-            if (filter.template_type === 'substr' || filter.template_type === 'bsubstr') {
-                setSanitySample(filter.template);
-            }
+            // TODO: commented as unimplemented, work on this later
+            // if (filter.template_type === 'substr' || filter.template_type === 'bsubstr') {
+            //     setSanitySample(filter.template);
+            // }
         } else {
             setEditingFilter(null);
             setFilterForm(emptyFilter());
@@ -867,27 +872,29 @@ export function SettingsPage() {
 
     // Sanity check: generate the replay curl + scoped result link. The
     // command is DISPLAY ONLY - the operator runs it from a suitable host.
-    const generateSanity = () => {
-        if (!editingFilter && !filters.length) return;
-        const filterId = editingFilter?.id;
-        const service = services.find(s => String(s.id) === sanityServiceId);
-        if (!filterId || !service || !sanityAgentId) {
-            setFilterError('Выберите агента и сервис и сохраните фильтр перед проверкой');
-            return;
-        }
-        const host = sanityHost.trim() || '10.10.<team>.<host>';
-        const result = buildSanityCheck(
-            { id: filterId, template_type: filterForm.template_type, template: filterForm.template, expression_source: filterForm.expression_source, ip_network: filterForm.ip_network },
-            sanitySample,
-            { agentId: sanityAgentId, serviceName: service.name, serviceHost: host, servicePort: service.port, https: false },
-            ''
-        );
-        setSanityResult(result);
-    };
+    // TODO: commented as unimplemented, work on this later
+    // const generateSanity = () => {
+    //     if (!editingFilter && !filters.length) return;
+    //     const filterId = editingFilter?.id;
+    //     const service = services.find(s => String(s.id) === sanityServiceId);
+    //     if (!filterId || !service || !sanityAgentId) {
+    //         setFilterError('Выберите агента и сервис и сохраните фильтр перед проверкой');
+    //         return;
+    //     }
+    //     const host = sanityHost.trim() || '10.10.<team>.<host>';
+    //     const result = buildSanityCheck(
+    //         { id: filterId, template_type: filterForm.template_type, template: filterForm.template, expression_source: filterForm.expression_source, ip_network: filterForm.ip_network },
+    //         sanitySample,
+    //         { agentId: sanityAgentId, serviceName: service.name, serviceHost: host, servicePort: service.port, https: false },
+    //         ''
+    //     );
+    //     setSanityResult(result);
+    // };
 
-    const streamsScope = editingFilter && !filterInspectsPayload(editingFilter)
-        ? buildStreamsScopeLink(editingFilter, sanityAgentId || null, '')
-        : null;
+    // TODO: commented as unimplemented, work on this later
+    // const streamsScope = editingFilter && !filterInspectsPayload(editingFilter)
+    //     ? buildStreamsScopeLink(editingFilter, sanityAgentId || null, '')
+    //     : null;
 
     return (
         <div className="SettingsPage">
@@ -1436,9 +1443,10 @@ export function SettingsPage() {
                                         const kind = e.target.value;
                                         const next: Filter = { ...filterForm, template_type: kind };
                                         // Substring matchers prefill the sanity sample.
-                                        if (kind === 'substr' || kind === 'bsubstr') {
-                                            setSanitySample(next.template);
-                                        }
+                                        // TODO: commented as unimplemented, work on this later
+                                        // if (kind === 'substr' || kind === 'bsubstr') {
+                                        //     setSanitySample(next.template);
+                                        // }
                                         setFilterForm(next);
                                     }}
                                     className="select-input"
@@ -1448,7 +1456,8 @@ export function SettingsPage() {
                                     <option value="substr">Substring</option>
                                     <option value="bsubstr">Binary Substring (HEX)</option>
                                     <option value="ip_cidr">IP / CIDR</option>
-                                    <option value="expression">Expression (CEL)</option>
+                                    {/* TODO: commented as unimplemented, work on this later */}
+                                    {/* <option value="expression">Expression (CEL)</option> */}
                                 </select>
                                 <select
                                     value={filterForm.action}
@@ -1491,7 +1500,8 @@ export function SettingsPage() {
                                     </select>
                                 </>
                             )}
-                            {filterForm.template_type === 'expression' && (
+                            {/* TODO: commented as unimplemented, work on this later */}
+                            {/* {filterForm.template_type === 'expression' && (
                                 <textarea
                                     placeholder={'CEL-выражение, напр.:\nprotocol == "TCP" && ip_in_cidr(remote_ip, "10.0.0.0/8") && payload.contains(b"flag{")'}
                                     value={filterForm.expression_source ?? ''}
@@ -1499,7 +1509,7 @@ export function SettingsPage() {
                                     rows={3}
                                     style={{ fontFamily: 'monospace', fontSize: '12px', width: 'calc(100% - 24px)', padding: '8px 12px', background: '#1a1a1a', border: '1px solid transparent', borderRadius: '8px', color: 'white', resize: 'vertical' }}
                                 />
-                            )}
+                            )} */}
                             <div style={{ display: 'flex', gap: '8px' }}>
                                 <select
                                     value={filterForm.direction}
@@ -1617,7 +1627,8 @@ export function SettingsPage() {
                             )}
 
                             {/* Expiry */}
-                            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                            {/* TODO: commented as unimplemented, work on this later */}
+                            {/* <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
                                 <label className="text-muted" style={{ fontSize: '12px' }}>Истекает:</label>
                                 <input
                                     type="datetime-local"
@@ -1625,7 +1636,7 @@ export function SettingsPage() {
                                     onChange={(e) => setFilterForm({ ...filterForm, expires_at: e.target.value || null })}
                                     style={{ flex: 1, background: '#1a1a1a', border: '1px solid #333', borderRadius: '6px', color: 'white', padding: '6px' }}
                                 />
-                            </div>
+                            </div> */}
 
                             <div className="color-picker-wrapper">
                                 <label>Цвет (Hue): {filterForm.color}°</label>
@@ -1647,7 +1658,8 @@ export function SettingsPage() {
                             </div>
 
                             {/* Sanity check */}
-                            <div style={{ borderTop: '1px solid #333', marginTop: '6px', paddingTop: '6px' }}>
+                            {/* TODO: commented as unimplemented, work on this later */}
+                            {/* <div style={{ borderTop: '1px solid #333', marginTop: '6px', paddingTop: '6px' }}>
                                 <h4 style={{ margin: '4px 0' }}>Проверка (sanity check)</h4>
                                 {filterInspectsPayload({ id: editingFilter?.id, template_type: filterForm.template_type, template: filterForm.template }) &&
                                     (filterForm.template_type !== 'expression' || expressionUsesPayload(filterForm.expression_source ?? '')) ? (
@@ -1734,7 +1746,7 @@ export function SettingsPage() {
                                         </div>
                                     )
                                 )}
-                            </div>
+                            </div> */}
 
                             {filterError && (
                                 <p style={{ color: '#e8a33d', fontSize: '12px', margin: '6px 0' }}>{filterError}</p>
