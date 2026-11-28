@@ -1627,7 +1627,8 @@ export function SettingsPage() {
                             )}
 
                             {/* Expiry */}
-                            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                            {/* TODO: commented as unimplemented, work on this later */}
+                            {/* <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
                                 <label className="text-muted" style={{ fontSize: '12px' }}>Истекает:</label>
                                 <input
                                     type="datetime-local"
@@ -1635,7 +1636,7 @@ export function SettingsPage() {
                                     onChange={(e) => setFilterForm({ ...filterForm, expires_at: e.target.value || null })}
                                     style={{ flex: 1, background: '#1a1a1a', border: '1px solid #333', borderRadius: '6px', color: 'white', padding: '6px' }}
                                 />
-                            </div>
+                            </div> */}
 
                             <div className="color-picker-wrapper">
                                 <label>Цвет (Hue): {filterForm.color}°</label>
