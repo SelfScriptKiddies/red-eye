@@ -9,8 +9,7 @@ import { PacketCard } from '../../components/PacketCard';
 import { DiffView } from '../../components/DiffView';
 
 import { TimelineBar } from '../../components/TimelineBar/TimelineBar';
-import { AiVerdictPanel } from '../../components/AiVerdict';
-import { SocTriagePanel } from '../../components/SocTriage';
+import { NotImplemented } from '../../components/NotImplemented';
 import { apiFetch, copyText, setStreamFavorite, FavoriteCapacityError } from '../../lib/api';
 import { formatBytes } from '../../lib/favoriteRetention';
 import { shq, pyStr } from '../../lib/exportEscaping';
@@ -932,10 +931,10 @@ export function PacketsPage() {
                     <div className="packet-toolbar">
                         <div className="toolbar-left">
                             {selectedStreamIds.length === 1 && (
-                                <AiVerdictPanel streamId={selectedStreamIds[0]} />
+                                <NotImplemented label="JEV" />
                             )}
                             {selectedStreamIds.length === 1 && (
-                                <SocTriagePanel streamId={selectedStreamIds[0]} />
+                                <NotImplemented label="SOC Triage" />
                             )}
                             <div className="stream-info-wrap">
                                 <button

@@ -1,0 +1,12 @@
+.not-implemented {
+    padding: 4px 10px;
+    font-size: 12px;
+    white-space: nowrap;
+    color: var(--re-text-secondary);
+    background-color: var(--re-bg-deep);
+    border: 1px dashed var(--re-border);
+    border-radius: 4px;
+    cursor: not-allowed;
+    /* Dimmed like a disabled control, but still readable as a message. */
+    opacity: 0.65;
+}
