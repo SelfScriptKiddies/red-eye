@@ -253,6 +253,7 @@ impl SnifferEngine {
 
         self.handle = Some(thread::spawn(move || {
             info!("Capture thread started on {}", prepared.interface);
+            let raw_ip = is_raw_ip(&prepared.interface);
             let mut rx = prepared.rx;
             let mut ports_snapshot: Vec<(TransportProto, u16)> =
                 ports.read().unwrap().iter().cloned().collect();
@@ -295,6 +296,13 @@ impl SnifferEngine {
                         warn!("Capture error: {}", e);
                         break;
                     }
+                };
+                let wrapped;
+                let frame: &[u8] = if raw_ip {
+                    wrapped = wrap_raw_ip(frame);
+                    wrapped.as_slice()
+                } else {
+                    frame
                 };
 
                 if let Some(conflict) = ports_snapshot_match_excluded(frame, &excluded_snapshot) {
@@ -368,6 +376,35 @@ impl SnifferEngine {
 /// refresh; matching checks membership linearly (sets hold at most dozens
 /// of entries).
 type PortSet = Vec<(TransportProto, u16)>;
+
+/// TUN and WireGuard devices carry IP packets with no link header; sysfs
+/// reports their type as ARPHRD_NONE.
+const ARPHRD_NONE: u32 = 65534;
+
+fn is_raw_ip(interface: &str) -> bool {
+    std::fs::read_to_string(format!("/sys/class/net/{interface}/type"))
+        .ok()
+        .and_then(|t| t.trim().parse::<u32>().ok())
+        .is_some_and(|t| t == ARPHRD_NONE)
+}
+
+// Both the port matcher below and the analyzer parse Ethernet frames only,
+// so a link-header-less packet gets a synthetic one.
+fn wrap_raw_ip(raw: &[u8]) -> Vec<u8> {
+    const IPV4: u16 = 0x0800;
+    const IPV6: u16 = 0x86dd;
+    let ethertype = match raw.first().map(|b| b >> 4) {
+        Some(4) => IPV4,
+        Some(6) => IPV6,
+        _ => return Vec::new(),
+    };
+    let mut frame = Vec::with_capacity(14 + raw.len());
+    frame.extend_from_slice(&[0xff; 6]);
+    frame.extend_from_slice(&[0x02; 6]);
+    frame.extend_from_slice(&ethertype.to_be_bytes());
+    frame.extend_from_slice(raw);
+    frame
+}
 
 /// Extract the (protocol, src_port, dst_port) triple of a frame, if it is
 /// a TCP/UDP frame.
@@ -612,6 +649,42 @@ async fn confirm_passive_applied(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_ipv4_gets_an_ethernet_header() {
+        let frame = wrap_raw_ip(&tcp_frame(5, 8282)[14..]);
+        assert_eq!(frame[..6], [0xff; 6]);
+        assert_eq!(frame[6..12], [0x02; 6]);
+        assert_eq!(frame[12..14], [0x08, 0x00]);
+        assert_eq!(
+            frame_transport(&frame),
+            Some((TransportProto::Tcp, 5, 8282))
+        );
+    }
+
+    #[test]
+    fn raw_ipv6_gets_an_ethernet_header() {
+        let mut raw = vec![0u8; 48];
+        raw[0] = 0x60;
+        raw[4..6].copy_from_slice(&8u16.to_be_bytes());
+        raw[6] = 17;
+        raw[41] = 7;
+        raw[42] = 0x1e;
+        raw[43] = 0x61;
+        let frame = wrap_raw_ip(&raw);
+        assert_eq!(frame[12..14], [0x86, 0xdd]);
+        assert_eq!(
+            frame_transport(&frame),
+            Some((TransportProto::Udp, 7, 7777))
+        );
+    }
+
+    #[test]
+    fn raw_non_ip_is_dropped() {
+        assert!(wrap_raw_ip(&[0x00, 1, 2, 3]).is_empty());
+        assert!(wrap_raw_ip(&[]).is_empty());
+        assert!(!is_raw_ip("no-such-interface-red-eye-test"));
+    }
 
     #[test]
     fn empty_filter_matches_nothing() {
