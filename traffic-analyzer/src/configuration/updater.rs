@@ -402,7 +402,7 @@ fn apply_config_sync(sync: WireConfigSync, cache: &Arc<cache::Cache>) {
     // Sync services
     let mut incoming_ids: HashSet<usize> = HashSet::new();
     let mut missing: Vec<(usize, dto::Service)> = Vec::new();
-    {
+    let to_remove: Vec<usize> = {
         let services_cache = cache.services.read().unwrap();
         for op in &sync.services {
             // Entries this build cannot interpret faithfully (unknown
@@ -422,26 +422,27 @@ fn apply_config_sync(sync: WireConfigSync, cache: &Arc<cache::Cache>) {
             }
         }
         let existing_ids: HashSet<usize> = services_cache.keys().cloned().collect();
-        let to_remove: Vec<usize> = existing_ids.difference(&incoming_ids).cloned().collect();
+        existing_ids.difference(&incoming_ids).cloned().collect()
+    };
 
-        if !missing.is_empty() || !to_remove.is_empty() {
-            debug!(
-                "Services sync: adding {} missing, removing {} stale",
-                missing.len(),
-                to_remove.len()
-            );
+    if !missing.is_empty() || !to_remove.is_empty() {
+        debug!(
+            "Services sync: adding {} missing, removing {} stale",
+            missing.len(),
+            to_remove.len()
+        );
 
-            // Write lock - вносим изменения
-            let mut services_cache = cache.services.write().unwrap();
-            for id in to_remove {
-                services_cache.remove(&id);
-            }
-            for (id, service) in missing {
-                services_cache.insert(id, service);
-            }
-        } else {
-            debug!("Services sync: no changes needed");
+        // The read guard above is scoped on purpose: std RwLock is not
+        // reentrant, so a write taken while it lives deadlocks this thread.
+        let mut services_cache = cache.services.write().unwrap();
+        for id in to_remove {
+            services_cache.remove(&id);
         }
+        for (id, service) in missing {
+            services_cache.insert(id, service);
+        }
+    } else {
+        debug!("Services sync: no changes needed");
     }
 
     // Sync filters: a full replacement with per-id revision gates (a
@@ -457,6 +458,9 @@ fn apply_config_sync(sync: WireConfigSync, cache: &Arc<cache::Cache>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
 
     fn envelope(update: Option<wire::settings_envelope::Update>) -> Vec<u8> {
         SettingsEnvelope {
@@ -483,6 +487,41 @@ mod tests {
                 is_global: true,
             }),
         }
+    }
+
+    fn config_sync(service_ids: &[u64]) -> WireConfigSync {
+        WireConfigSync {
+            services: service_ids
+                .iter()
+                .map(|id| sample_service_op(*id))
+                .collect(),
+            filters: Vec::new(),
+        }
+    }
+
+    fn seed_service(cache: &cache::Cache, id: u64) {
+        let (id, service) = service_op(sample_service_op(id)).unwrap();
+        cache.services.write().unwrap().insert(id, service);
+    }
+
+    fn cached_service_ids(cache: &cache::Cache) -> Vec<usize> {
+        let mut ids: Vec<usize> = cache.services.read().unwrap().keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Off-thread with a deadline: a regression here is a hang, and only
+    /// the deadline turns a hang into a failure.
+    fn apply_config_sync_off_thread(sync: WireConfigSync, cache: &Arc<cache::Cache>) {
+        let (done, finished) = mpsc::channel();
+        let cache = Arc::clone(cache);
+        thread::spawn(move || {
+            apply_config_sync(sync, &cache);
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("apply_config_sync did not return: it deadlocked on the services lock");
     }
 
     #[test]
@@ -526,5 +565,33 @@ mod tests {
         let mut lie = envelope(None);
         lie.extend_from_slice(&[0x42, 0xff, 0xff, 0xff, 0xff, 0x0f]);
         assert!(decode_settings_update(&lie).is_err());
+    }
+
+    #[test]
+    fn config_sync_that_drops_a_service_returns() {
+        // Held because the sync ends in sync_filters, replacing the global set.
+        let _guard = crate::filters::FILTERS_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let cache = Arc::new(cache::Cache::new(60));
+        seed_service(&cache, 1);
+        seed_service(&cache, 2);
+
+        apply_config_sync_off_thread(config_sync(&[1]), &cache);
+
+        assert_eq!(cached_service_ids(&cache), vec![1]);
+    }
+
+    #[test]
+    fn config_sync_that_adds_a_service_returns() {
+        let _guard = crate::filters::FILTERS_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let cache = Arc::new(cache::Cache::new(60));
+        seed_service(&cache, 1);
+
+        apply_config_sync_off_thread(config_sync(&[1, 2]), &cache);
+
+        assert_eq!(cached_service_ids(&cache), vec![1, 2]);
     }
 }
