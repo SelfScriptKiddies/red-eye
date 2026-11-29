@@ -77,6 +77,11 @@ impl FilterEntry {
 // Global storage for filters.
 static PACKET_FILTERS: Lazy<RwLock<Vec<FilterEntry>>> = Lazy::new(|| RwLock::new(Vec::new()));
 
+/// PACKET_FILTERS is a process-global: tests that mutate it must not
+/// run concurrently.
+#[cfg(test)]
+pub(crate) static FILTERS_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Pure direction check: does a filter with this direction apply to a
 /// packet with this packet direction?
 ///
@@ -479,10 +484,6 @@ fn remote_port_of(ctx: &FilterContext<'_>) -> u16 {
 mod tests {
     use super::*;
     use crate::filters::spec::{GroupBy, Targets, ThresholdCfg};
-
-    /// PACKET_FILTERS is a process-global: tests that mutate it must not
-    /// run concurrently.
-    static FILTERS_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn ctx<'a>(payload: &'a [u8], direction: Direction) -> FilterContext<'a> {
         FilterContext {
