@@ -7,6 +7,17 @@
     border: 1px solid #757575;
 }
 
+/* Packet anchor from a /packets?packet= link: one background pulse that
+   fades out over the same 3 s the page keeps the highlight state. */
+.packet-card--highlight {
+    animation: packet-highlight-fade 3s ease-out;
+}
+
+@keyframes packet-highlight-fade {
+    0% { background-color: rgba(0, 137, 206, 0.35); }
+    100% { background-color: var(--re-bg-card); }
+}
+
 .packet-orig {
     margin-right: auto;
     border-left: 4px solid #2196F3;

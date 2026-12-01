@@ -19,6 +19,9 @@ interface TimelineBarProps {
     onSelect: (_startTime: number, _endTime: number) => void;
     onClear: () => void;
     clearRef?: React.MutableRefObject<(() => void) | null>;
+    // Selection restored from the /packets URL: drawn once when the
+    // histogram data arrives; onSelect must not fire again.
+    initialRange?: { start: number; end: number } | null;
 }
 
 type DragState =
@@ -33,7 +36,7 @@ function formatHHMM(ts: number): string {
     return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
-export function TimelineBar({ onSelect, onClear, clearRef }: TimelineBarProps) {
+export function TimelineBar({ onSelect, onClear, clearRef, initialRange }: TimelineBarProps) {
     const { data = [] } = useQuery({
         queryKey: ['histogram', 60],
         queryFn: ({ signal }) => apiFetch<HistogramBucket[]>('/api/stream/histogram?bucket_secs=60', signal),
@@ -269,6 +272,17 @@ export function TimelineBar({ onSelect, onClear, clearRef }: TimelineBarProps) {
             setSelectionRect(null);
         }
     }, [drag]);
+
+    // URL-driven selection: placed once at the percentages of start/end
+    // within the first rendered viewport. The parent already holds the
+    // times from the URL, so onSelect is deliberately not called.
+    const initialAppliedRef = useRef(false);
+    useEffect(() => {
+        if (initialAppliedRef.current || !chartData || !initialRange) return;
+        initialAppliedRef.current = true;
+        const pct = (t: number) => Math.max(0, Math.min(100, ((t - chartData.viewLeft) / chartData.viewWindow) * 100));
+        setDrag({ kind: 'selected', leftPct: pct(initialRange.start), rightPct: pct(initialRange.end) });
+    }, [chartData, initialRange]);
 
     // Window mouse events for drag/move/resize — attaches once per active drag
     useEffect(() => {

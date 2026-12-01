@@ -72,6 +72,33 @@
     transform: scale(1.15);
 }
 
+/* Copy-link button: hidden until hover like the ban button */
+.stream-link-btn {
+    background: transparent !important;
+    border: none !important;
+    outline: none !important;
+    box-shadow: none !important;
+    color: var(--re-text-secondary);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    padding: 0 !important;
+    margin-right: 8px;
+    opacity: 0;
+    transition: opacity 0.15s, color 0.15s;
+    line-height: 1;
+    flex-shrink: 0;
+}
+
+.stream-card:hover .stream-link-btn {
+    opacity: 0.5;
+}
+
+.stream-link-btn:hover {
+    opacity: 1 !important;
+    color: var(--re-accent);
+}
+
 /* Right column: IP, time, protocol + count */
 .info-block {
     color: var(--re-text-secondary);

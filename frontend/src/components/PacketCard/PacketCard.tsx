@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { queryClient } from '../../lib/queryClient';
 import { apiFetch } from '../../lib/api';
 import { useHttpMessages } from '../../lib/useHttpMessages';
+import { buildPacketsUrl } from '../../lib/streamsLink';
 import './PacketCard.css';
 
 type ViewMode = 'text' | 'hex' | 'python' | 'http' | 'grpc';
@@ -20,6 +21,8 @@ interface PacketProps {
     onQuickBlock?: (_pattern: string) => void;
     onDiffSelect?: (_packet: { id: number; packet_data: string; direction: string }) => void;
     diffSelected?: boolean;
+    onCopyLink?: (_url: string) => void;
+    highlighted?: boolean;
     _merged_count?: number;
     _stream_id?: number;
     showStreamId?: boolean;
@@ -333,7 +336,7 @@ interface TagTrigger {
     color: number;
 }
 
-export const PacketCard = memo(function PacketCard({ direction, id, packet_data, stream_id, timestamp, isHttp, isGrpc, onHeaderSearch, onHeaderExclude, onQuickBlock, onDiffSelect, diffSelected, _merged_count, _stream_id, showStreamId }: PacketProps) {
+export const PacketCard = memo(function PacketCard({ direction, id, packet_data, stream_id, timestamp, isHttp, isGrpc, onHeaderSearch, onHeaderExclude, onQuickBlock, onDiffSelect, diffSelected, onCopyLink, highlighted, _merged_count, _stream_id, showStreamId }: PacketProps) {
     const [viewMode, setViewMode] = useState<ViewMode>(isGrpc ? 'grpc' : isHttp ? 'http' : 'text');
     // Render the full card by default; click still collapses. (PR #13's lazy
     // collapse-by-default showed every packet as a gray preview line until clicked.)
@@ -632,7 +635,7 @@ export const PacketCard = memo(function PacketCard({ direction, id, packet_data,
     };
 
     return (
-        <div className={`packet-card ${direction === 'orig' ? 'packet-orig' : 'packet-dest'}`}>
+        <div className={`packet-card ${direction === 'orig' ? 'packet-orig' : 'packet-dest'}${highlighted ? ' packet-card--highlight' : ''}`}>
             <div className="packet-header" onClick={() => setIsExpanded(prev => !prev)} style={{ cursor: 'pointer' }}>
                 <div className="view-mode-switcher">
                     <button
@@ -696,6 +699,14 @@ export const PacketCard = memo(function PacketCard({ direction, id, packet_data,
                     {viewMode !== 'http' && (
                         <div className="packet-btn-group">
                             <button className="copy-btn" onClick={copy} title="Copy to clipboard">Copy</button>
+                            {onCopyLink && (
+                                <button
+                                    className="copy-btn packet-link-btn"
+                                    onMouseDown={e => e.preventDefault()}
+                                    onClick={() => onCopyLink(buildPacketsUrl(window.location.origin, { streams: [_stream_id ?? stream_id], packet: id }))}
+                                    title="Скопировать ссылку на пакет"
+                                >Link</button>
+                            )}
                             {onDiffSelect && (
                                 <button className={`diff-select-btn ${diffSelected ? 'selected' : ''}`}
                                     onClick={() => onDiffSelect({ id, packet_data, direction })}

@@ -3,6 +3,7 @@ import { memo } from 'react';
 import moment from 'moment';
 import { StreamSign } from "../StreamSign"
 import { formatBytes, retentionBadge } from '../../lib/favoriteRetention';
+import { buildPacketsUrl } from '../../lib/streamsLink';
 
 interface StreamCardProps {
     streamObj: any;
@@ -11,10 +12,11 @@ interface StreamCardProps {
     onFavoriteToggle: (_id: any, _isFavorite: boolean) => void;
     onIpFilter?: (_ip: string) => void;
     onIpBan?: (_ip: string) => void;
+    onCopyLink?: (_url: string) => void;
     tagColors?: Record<string, number>;
 }
 
-export const StreamCard = memo(function StreamCard({ streamObj, selected, onStreamClick, onFavoriteToggle, onIpFilter, onIpBan, tagColors = {} }: StreamCardProps) {
+export const StreamCard = memo(function StreamCard({ streamObj, selected, onStreamClick, onFavoriteToggle, onIpFilter, onIpBan, onCopyLink, tagColors = {} }: StreamCardProps) {
     let containsFlag = streamObj.tags.includes("flag") || streamObj.tags.includes("Flag");
     const isFavorite = !!streamObj.favorite;
     const badge = retentionBadge(isFavorite, streamObj.retention_state, streamObj.archive_error);
@@ -83,6 +85,21 @@ export const StreamCard = memo(function StreamCard({ streamObj, selected, onStre
                         <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>
                     </svg>
                 </button>
+                {onCopyLink && (
+                    <button
+                        className="stream-link-btn"
+                        title="Скопировать ссылку на стрим"
+                        onClick={(e) => {
+                            e.stopPropagation();
+                            onCopyLink(buildPacketsUrl(window.location.origin, { streams: [streamObj.id] }));
+                        }}
+                    >
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
+                            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+                        </svg>
+                    </button>
+                )}
                 <p>
                     <StreamSign incoming={streamObj.incoming} containsFlag={containsFlag} />
                     {(() => {
