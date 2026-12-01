@@ -92,7 +92,10 @@ impl StreamRepository {
                 retention_state,
                 segment_index,
                 retention_bytes,
-                continuation_of
+                continuation_of,
+                tag_stats,
+                flag_in,
+                flag_out
             FROM (
                 SELECT
                     str.id AS stream_id,
@@ -110,12 +113,22 @@ impl StreamRepository {
                     str.retention_state AS retention_state,
                     str.segment_index AS segment_index,
                     str.retention_bytes AS retention_bytes,
-                    str.continuation_of AS continuation_of
+                    str.continuation_of AS continuation_of,
+                    st.tag_stats AS tag_stats,
+                    st.flag_in AS flag_in,
+                    st.flag_out AS flag_out
                 FROM stream str
                 JOIN service s ON s.id = str.service_id
                 LEFT JOIN LATERAL (
-                    SELECT array_agg(DISTINCT stg.tag_name) AS tags
+                    SELECT array_agg(DISTINCT stg.tag_name) AS tags,
+                           json_agg(json_build_object('name', stg.tag_name, 'count', stg.count,
+                                                      'in_count', stg.in_count, 'out_count', stg.out_count,
+                                                      'first_packet_id', stg.first_packet_id)
+                                    ORDER BY stg.tag_name) AS tag_stats,
+                           COALESCE(SUM(stg.in_count) FILTER (WHERE tn.action = 'flag'), 0)::bigint AS flag_in,
+                           COALESCE(SUM(stg.out_count) FILTER (WHERE tn.action = 'flag'), 0)::bigint AS flag_out
                     FROM stream_tag stg
+                    LEFT JOIN tag_name tn ON tn.name = stg.tag_name
                     WHERE stg.stream_id = str.id
                 ) st ON true
             ) streams_list"#,

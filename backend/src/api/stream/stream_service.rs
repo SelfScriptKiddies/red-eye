@@ -1,9 +1,38 @@
-use crate::api::stream::stream_dto::{HistogramBucket, Stream, StreamListResponse, StreamResponse};
+use crate::api::stream::stream_dto::{
+    HistogramBucket, Stream, StreamListResponse, StreamResponse, TagStat, stream_direction,
+    tag_direction,
+};
 use crate::api::stream::stream_repository::StreamRepository;
 use sqlx::PgPool;
 
 pub(crate) struct StreamService {
     stream_repository: StreamRepository,
+}
+
+/// The lateral emits each tag as json_build_object(name, count,
+/// in_count, out_count, first_packet_id); the direction is derived here
+/// so the wire shape stays one field.
+#[derive(serde::Deserialize)]
+struct RawTagStat {
+    name: String,
+    count: i64,
+    in_count: i64,
+    out_count: i64,
+    first_packet_id: Option<i64>,
+}
+
+fn parse_tag_stats(value: Option<serde_json::Value>) -> Vec<TagStat> {
+    value
+        .and_then(|v| serde_json::from_value::<Vec<RawTagStat>>(v).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|raw| TagStat {
+            name: raw.name,
+            count: raw.count,
+            direction: tag_direction(raw.in_count, raw.out_count),
+            first_packet_id: raw.first_packet_id,
+        })
+        .collect()
 }
 
 impl StreamService {
@@ -77,6 +106,8 @@ impl StreamService {
                 segment_index: row.segment_index,
                 retention_bytes: row.retention_bytes,
                 continuation_of: row.continuation_of,
+                tag_stats: parse_tag_stats(row.tag_stats),
+                direction: stream_direction(row.flag_in, row.flag_out),
             })
             .collect();
 

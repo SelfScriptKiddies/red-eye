@@ -102,6 +102,12 @@ pub(crate) struct StreamListRow {
     pub retention_bytes: i64,
     #[sqlx(default)]
     pub continuation_of: Option<i64>,
+    #[sqlx(default)]
+    pub tag_stats: Option<serde_json::Value>,
+    #[sqlx(default)]
+    pub flag_in: i64,
+    #[sqlx(default)]
+    pub flag_out: i64,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -127,6 +133,46 @@ pub struct StreamListResponse {
     pub retention_bytes: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub continuation_of: Option<i64>,
+    /// Per-tag trigger counters carried to the UI cards.
+    pub tag_stats: Vec<TagStat>,
+    /// Direction of the stream's flag tags: absent when no flag matched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction: Option<&'static str>,
+}
+
+/// One tag's triggers on a stream, with the jump-to-first-packet anchor.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct TagStat {
+    pub name: String,
+    pub count: i64,
+    pub direction: &'static str,
+    pub first_packet_id: Option<i64>,
+}
+
+/// Direction of one tag's triggers: `in` when nothing went out, `out`
+/// when nothing came in, `both` when the split is mixed.
+pub fn tag_direction(in_count: i64, out_count: i64) -> &'static str {
+    if out_count == 0 {
+        "in"
+    } else if in_count == 0 {
+        "out"
+    } else {
+        "both"
+    }
+}
+
+/// Stream-level direction from the flag-action tag sums. None when no
+/// flag tag ever matched.
+pub fn stream_direction(flag_in: i64, flag_out: i64) -> Option<&'static str> {
+    if flag_in == 0 && flag_out == 0 {
+        None
+    } else if flag_out == 0 {
+        Some("in")
+    } else if flag_in == 0 {
+        Some("out")
+    } else {
+        Some("both")
+    }
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -136,6 +182,27 @@ pub struct HistogramBucket {
     pub packet_count: i64,
     /// Flag tag triggers in the bucket (tag_name.action = 'flag').
     pub flag_count: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{stream_direction, tag_direction};
+
+    #[test]
+    fn tag_direction_is_in_out_or_both() {
+        assert_eq!(tag_direction(7, 0), "in");
+        assert_eq!(tag_direction(0, 5), "out");
+        assert_eq!(tag_direction(3, 4), "both");
+        assert_eq!(tag_direction(0, 0), "in");
+    }
+
+    #[test]
+    fn stream_direction_needs_a_flag_match() {
+        assert_eq!(stream_direction(0, 0), None);
+        assert_eq!(stream_direction(7, 0), Some("in"));
+        assert_eq!(stream_direction(0, 2), Some("out"));
+        assert_eq!(stream_direction(1, 1), Some("both"));
+    }
 }
 
 impl Stream {
