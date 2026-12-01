@@ -316,6 +316,7 @@ pub fn streams_query(args: &Value) -> String {
     let mut q = Vec::new();
     for (arg, key) in [
         ("service_id", "service_id"),
+        ("service_name", "service_name"),
         ("agent_id", "agent_id"),
         ("tag_id", "tag_id"),
         ("ip", "ip"),
@@ -397,5 +398,11 @@ mod tests {
             streams_query(&args),
             "agent_id=vulnbox1&protocol=TCP&favorite=true&limit=100"
         );
+    }
+
+    #[test]
+    fn streams_query_passes_service_name() {
+        let args = json!({"service_name": "web app", "limit": 500});
+        assert_eq!(streams_query(&args), "service_name=web%20app&limit=100");
     }
 }

@@ -25,16 +25,19 @@ async fn list_services(pool: web::Data<PgPool>, req: HttpRequest) -> impl Respon
     if let Err(r) = guard(pool.get_ref(), &req).await {
         return r;
     }
-    match sqlx::query_as::<_, (i64, String, i32, String, bool)>(
-        "SELECT id, name, port, protocol, is_global FROM service ORDER BY id ASC LIMIT 200",
+    // A name holds one id per port row, so the caller can pass any of
+    // them as search_streams service_id.
+    match sqlx::query_as::<_, (String, Vec<i64>, Vec<i32>, Vec<String>)>(
+        "SELECT name, array_agg(id ORDER BY id), array_agg(port ORDER BY id), \
+         array_agg(protocol ORDER BY id) FROM service GROUP BY name ORDER BY name LIMIT 200",
     )
     .fetch_all(pool.get_ref())
     .await
     {
         Ok(rows) => HttpResponse::Ok().json(
             rows.into_iter()
-                .map(|(id, name, port, protocol, is_global)| {
-                    json!({"id": id, "name": name, "port": port, "protocol": protocol, "is_global": is_global})
+                .map(|(name, ids, ports, protocols)| {
+                    json!({"name": name, "ids": ids, "ports": ports, "protocols": protocols})
                 })
                 .collect::<Vec<_>>(),
         ),
@@ -69,6 +72,7 @@ async fn list_agents(
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct StreamsQuery {
     service_id: Option<i64>,
+    service_name: Option<String>,
     agent_id: Option<String>,
     tag_id: Option<i64>,
     favorite: Option<bool>,
@@ -113,6 +117,7 @@ async fn list_streams(
     let mut n = 3;
     for (cond, present) in [
         (" AND s.service_id = {n}::bigint", q.service_id.is_some()),
+        (" AND sv.name = {n}::text", q.service_name.is_some()),
         (" AND s.agent_id = {n}::text", q.agent_id.is_some()),
         (" AND s.favorite = {n}::boolean", q.favorite.is_some()),
         (
@@ -171,6 +176,9 @@ async fn list_streams(
     .bind(cursor_id);
     if let Some(v) = q.service_id {
         query = query.bind(v);
+    }
+    if let Some(v) = &q.service_name {
+        query = query.bind(v.clone());
     }
     if let Some(v) = &q.agent_id {
         query = query.bind(v.clone());
@@ -906,5 +914,109 @@ mod tests {
                 path
             );
         }
+    }
+
+    #[actix_web::test]
+    #[ignore = "needs a scratch Postgres initialized from database/init (MCP_TEST_DATABASE_URL)"]
+    async fn mcp_services_group_ids_by_name() {
+        let url = std::env::var("MCP_TEST_DATABASE_URL").expect("MCP_TEST_DATABASE_URL is not set");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&url)
+            .await
+            .expect("connect to the scratch database");
+
+        sqlx::query(
+            "INSERT INTO app_settings (key, value) VALUES ('mcp_service_token', $1)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(crate::api::soc::bearer::token_hash(
+            "live-test-service-token",
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // A re-run against the same scratch database starts with the
+        // previous run's rows still present; remove them first.
+        sqlx::query(
+            "DELETE FROM stream WHERE service_id IN \
+             (SELECT id FROM service WHERE name IN ('dup', 'solo'))",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM service WHERE name IN ('dup', 'solo')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        for (name, port) in [("dup", 80), ("dup", 443), ("solo", 8080)] {
+            sqlx::query("INSERT INTO service (name, port, protocol) VALUES ($1, $2, 'TCP')")
+                .bind(name)
+                .bind(port)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO stream (src_ip, src_port, dst_ip, dst_port, protocol, active, service_id, agent_id)
+            SELECT '10.10.0.6', 40001, '10.10.0.9', s.port, 'TCP', FALSE, s.id, 'vulnbox2'
+            FROM service s WHERE s.name IN ('dup', 'solo')
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let app = actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(web::Data::new(pool.clone()))
+                .service(web::scope("/api").configure(config)),
+        )
+        .await;
+        let get = |uri: &str| {
+            actix_web::test::TestRequest::get()
+                .uri(uri)
+                .insert_header(("Authorization", "Bearer live-test-service-token"))
+                .to_request()
+        };
+
+        let resp = actix_web::test::call_service(&app, get("/api/mcp/services")).await;
+        let status = resp.status();
+        let body: serde_json::Value = actix_web::test::read_body_json(resp).await;
+        assert_eq!(status, 200, "services list: {}", body["error"]);
+        let rows = body.as_array().expect("services is an array");
+        assert_eq!(rows[0]["name"], "dup", "grouped rows are ordered by name");
+        let ids: Vec<i64> = rows[0]["ids"]
+            .as_array()
+            .expect("ids is an array")
+            .iter()
+            .map(|v| v.as_i64().expect("id is an integer"))
+            .collect();
+        assert_eq!(ids.len(), 2, "dup has one id per port row");
+        assert!(ids[0] < ids[1], "ids are in ascending order");
+        let ports: Vec<i64> = rows[0]["ports"]
+            .as_array()
+            .expect("ports is an array")
+            .iter()
+            .map(|v| v.as_i64().expect("port is an integer"))
+            .collect();
+        assert_eq!(ports, vec![80, 443], "ports follow the id order");
+        let solo = rows
+            .iter()
+            .find(|r| r["name"] == "solo")
+            .expect("solo is listed");
+        assert_eq!(solo["ports"], json!([8080]));
+
+        let resp =
+            actix_web::test::call_service(&app, get("/api/mcp/streams?service_name=solo")).await;
+        let status = resp.status();
+        let body: serde_json::Value = actix_web::test::read_body_json(resp).await;
+        assert_eq!(status, 200, "service_name filter: {}", body["error"]);
+        let rows = body.as_array().expect("streams is an array");
+        assert_eq!(rows.len(), 1, "service_name=solo matches one stream");
+        assert_eq!(rows[0]["service_name"], "solo");
     }
 }

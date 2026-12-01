@@ -42,7 +42,7 @@ pub fn catalog() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "list_services",
-            description: "List monitored services (id, name, port, protocol, assignment mode). No payloads.",
+            description: "List monitored services grouped by name: name, ids (one per port row), ports, protocols. Pass an id as search_streams service_id.",
             class: ToolClass::ReadOnly,
             schema: json!({"type": "object", "properties": {}}),
         },
@@ -54,12 +54,13 @@ pub fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "search_streams",
-            description: "Keyset-paginated stream search with bounded service, agent, tag, favorite, IP, protocol and time filters. Returns summaries, not payloads.",
+            description: "Keyset-paginated stream search. from_secs and to_secs are RELATIVE seconds back from now (from_secs=7200 is the last two hours). For a window in the past page with cursor_time (absolute unix seconds) and cursor_id (stream id) copied from the last row of the previous page. limit is 1..100, default 20. Results carry service_name and url.",
             class: ToolClass::ReadOnly,
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "service_id": {"type": "integer"},
+                    "service_id": {"type": "integer", "description": "one id from list_services; a name has one id per port"},
+                    "service_name": {"type": "string", "maxLength": 255, "description": "exact service name; narrows to the streams of every port row of that name"},
                     "agent_id": {"type": "string", "maxLength": 255},
                     "tag_id": {"type": "integer"},
                     "favorite": {"type": "boolean"},
@@ -952,6 +953,31 @@ mod tests {
         assert!(validate_args(Some(&deep_map)).is_err());
         let ok = json!({"stream_id": 1}).as_object().unwrap().clone();
         assert!(validate_args(Some(&ok)).is_ok());
+    }
+
+    #[test]
+    fn catalog_describes_relative_time_and_limits() {
+        let search = catalog()
+            .into_iter()
+            .find(|t| t.name == "search_streams")
+            .unwrap();
+        assert!(
+            search.description.contains("RELATIVE"),
+            "search_streams: {}",
+            search.description
+        );
+        assert!(search.description.contains("cursor_time"));
+        assert!(search.description.contains("1..100"));
+        assert!(search.schema["properties"]["service_name"].is_object());
+        let services = catalog()
+            .into_iter()
+            .find(|t| t.name == "list_services")
+            .unwrap();
+        assert!(
+            services.description.contains("one per port"),
+            "list_services: {}",
+            services.description
+        );
     }
 
     #[test]
