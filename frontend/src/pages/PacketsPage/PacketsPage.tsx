@@ -84,6 +84,7 @@ function StreamRow({ index = 0, style, streams, selectedStreamIds, handleStreamC
 // Row component for virtual packet list
 interface PacketRowProps {
     packets: any[];
+    streamsArray: any[];
     isMultiSelect: boolean;
     selectedStreamL7: string | null;
     diffLeft: any | null;
@@ -99,7 +100,7 @@ interface PacketRowProps {
 // by array index (see useStableRowHeight).
 const packetRowKey = (packet: any): string => `${packet._stream_id ?? packet.stream_id}:${packet.id}`;
 
-const PacketRow = ({ index = 0, style, packets, isMultiSelect, selectedStreamL7, diffLeft, addHeaderFilter, onHeaderExclude, onQuickBlock, onDiffSelect, highlightPacketId, onCopyLink }: PacketRowProps & { index?: number; style?: CSSProperties; ariaAttributes?: object }) => {
+const PacketRow = ({ index = 0, style, packets, streamsArray, isMultiSelect, selectedStreamL7, diffLeft, addHeaderFilter, onHeaderExclude, onQuickBlock, onDiffSelect, highlightPacketId, onCopyLink }: PacketRowProps & { index?: number; style?: CSSProperties; ariaAttributes?: object }) => {
     const packet = packets[index];
     if (!packet) return null;
     const rowKey = packetRowKey(packet);
@@ -108,6 +109,7 @@ const PacketRow = ({ index = 0, style, packets, isMultiSelect, selectedStreamL7,
             <PacketCard
                 key={rowKey}
                 {...packet}
+                stream={streamsArray.find((s: any) => s.id === (packet._stream_id ?? packet.stream_id))}
                 showStreamId={isMultiSelect}
                 isHttp={selectedStreamL7 === 'http1'}
                 isGrpc={selectedStreamL7 === 'grpc'}
@@ -571,6 +573,7 @@ export function PacketsPage() {
 
     const packetRowProps = useMemo(() => ({
         packets: mergedPackets,
+        streamsArray,
         isMultiSelect,
         selectedStreamL7,
         diffLeft,
@@ -580,7 +583,7 @@ export function PacketsPage() {
         onDiffSelect,
         highlightPacketId,
         onCopyLink: copyCardLink,
-    }), [mergedPackets, isMultiSelect, selectedStreamL7, diffLeft, addHeaderFilter, onHeaderExclude, onQuickBlock, onDiffSelect, highlightPacketId, copyCardLink]);
+    }), [mergedPackets, streamsArray, isMultiSelect, selectedStreamL7, diffLeft, addHeaderFilter, onHeaderExclude, onQuickBlock, onDiffSelect, highlightPacketId, copyCardLink]);
 
     // Packet cards expand on click, so their height is variable. A fixed rowHeight
     // makes an expanded card overlap the rows below it — measure each row instead.

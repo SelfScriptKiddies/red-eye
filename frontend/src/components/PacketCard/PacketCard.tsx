@@ -4,6 +4,7 @@ import { queryClient } from '../../lib/queryClient';
 import { apiFetch } from '../../lib/api';
 import { useHttpMessages } from '../../lib/useHttpMessages';
 import { buildPacketsUrl } from '../../lib/streamsLink';
+import { packetInfo, PacketInfoRow } from './packetInfo';
 import './PacketCard.css';
 
 type ViewMode = 'text' | 'hex' | 'python' | 'http' | 'grpc';
@@ -14,6 +15,9 @@ interface PacketProps {
     packet_data: string;
     stream_id: number;
     timestamp: number;
+    timestamp_microseconds?: number;
+    ttl?: number | null;
+    stream?: { src_ip?: string; dst_ip?: string };
     isHttp?: boolean;
     isGrpc?: boolean;
     onHeaderSearch?: (_name: string, _value: string) => void;
@@ -336,11 +340,12 @@ interface TagTrigger {
     color: number;
 }
 
-export const PacketCard = memo(function PacketCard({ direction, id, packet_data, stream_id, timestamp, isHttp, isGrpc, onHeaderSearch, onHeaderExclude, onQuickBlock, onDiffSelect, diffSelected, onCopyLink, highlighted, _merged_count, _stream_id, showStreamId }: PacketProps) {
+export const PacketCard = memo(function PacketCard({ direction, id, packet_data, stream_id, timestamp, timestamp_microseconds, ttl, stream, isHttp, isGrpc, onHeaderSearch, onHeaderExclude, onQuickBlock, onDiffSelect, diffSelected, onCopyLink, highlighted, _merged_count, _stream_id, showStreamId }: PacketProps) {
     const [viewMode, setViewMode] = useState<ViewMode>(isGrpc ? 'grpc' : isHttp ? 'http' : 'text');
     // Render the full card by default; click still collapses. (PR #13's lazy
     // collapse-by-default showed every packet as a gray preview line until clicked.)
     const [isExpanded, setIsExpanded] = useState(true);
+    const [infoOpen, setInfoOpen] = useState(false);
     const [grpcData, setGrpcData] = useState<any[] | null>(null);
     const [grpcLoading, setGrpcLoading] = useState(false);
     const [httpData, setHttpData] = useState<HttpMessageData | null>(null);
@@ -351,6 +356,10 @@ export const PacketCard = memo(function PacketCard({ direction, id, packet_data,
     const bytes = useMemo(() => base64ToBytes(packet_data), [packet_data]);
     const utf8 = useMemo(() => toUtf8Preview(bytes), [bytes]);
     const formattedTime = new Date(timestamp * 1000).toLocaleTimeString();
+    const infoRows: PacketInfoRow[] = useMemo(
+        () => packetInfo({ timestamp, timestamp_microseconds, direction, ttl, packet_data }, stream),
+        [timestamp, timestamp_microseconds, direction, ttl, packet_data, stream],
+    );
 
     // Cached + aborted HTTP message list (shared across cards of the same stream).
     const { data: httpMessages } = useHttpMessages(isExpanded && isHttp ? stream_id : null);
@@ -667,6 +676,11 @@ export const PacketCard = memo(function PacketCard({ direction, id, packet_data,
                 {showStreamId && _stream_id && (
                     <span style={{ fontSize: '10px', color: 'var(--re-text-dim)', fontFamily: 'var(--re-font-mono, monospace)' }}>#{_stream_id}</span>
                 )}
+                <button
+                    className={`packet-info-toggle${infoOpen ? ' active' : ''}`}
+                    onClick={(e) => { e.stopPropagation(); setInfoOpen((v) => !v); }}
+                    title="Свойства пакета"
+                >i</button>
                 <span className={`packet-direction ${direction}`}>
                     {direction === 'orig' ? '← Исходящий' : '→ Входящий'}
                 </span>
@@ -675,6 +689,17 @@ export const PacketCard = memo(function PacketCard({ direction, id, packet_data,
                 )}
                 <span className="expand-indicator">{isExpanded ? '▼' : '▶'}</span>
             </div>
+
+            {infoOpen && (
+                <div className="packet-info">
+                    {infoRows.map((row) => (
+                        <div key={row.label} className="packet-info-row">
+                            <span className="packet-info-label">{row.label}</span>
+                            <span className="packet-info-value">{row.value}</span>
+                        </div>
+                    ))}
+                </div>
+            )}
 
             {!isExpanded && (
                 <div className="packet-preview" onClick={() => setIsExpanded(true)} style={{ cursor: 'pointer' }}>

@@ -455,3 +455,44 @@
     padding: 0 4px;
     flex-shrink: 0;
 }
+/* The "i" toggle in the header: shows the per-packet facts block. */
+.packet-info-toggle {
+    background: none;
+    border: 1px solid var(--re-border, #444);
+    border-radius: 4px;
+    color: var(--re-text-dim, #999);
+    cursor: pointer;
+    font-family: var(--re-font-mono, monospace);
+    font-size: 10px;
+    line-height: 1;
+    padding: 2px 6px;
+    flex-shrink: 0;
+}
+
+.packet-info-toggle.active,
+.packet-info-toggle:hover {
+    color: var(--re-text, #eee);
+    border-color: var(--re-text-dim, #777);
+}
+
+.packet-info {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    gap: 2px 10px;
+    background: var(--re-bg-card, #353535);
+    border: 1px solid var(--re-border, #444);
+    border-radius: 6px;
+    font-family: var(--re-font-mono, monospace);
+    font-size: 11px;
+    margin-bottom: 8px;
+    padding: 6px 10px;
+}
+
+.packet-info-label {
+    color: var(--re-text-dim, #888);
+}
+
+.packet-info-value {
+    color: var(--re-text, #eee);
+    word-break: break-all;
+}
