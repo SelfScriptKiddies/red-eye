@@ -3,6 +3,7 @@ mod auth;
 mod backend;
 mod config;
 mod handler;
+mod sse;
 mod state;
 mod streams;
 mod tools;
@@ -49,6 +50,8 @@ async fn main() {
         }
     };
 
+    let cancellation = CancellationToken::new();
+
     let app_state = Arc::new(auth::AppState {
         backend: backend.clone(),
         rate_token: state::RateLimiter::new(
@@ -64,9 +67,9 @@ async fn main() {
             config.limits.max_sessions,
         ),
         permits: Arc::new(tokio::sync::Semaphore::new(config.limits.max_concurrent)),
+        shutdown: cancellation.clone(),
     });
 
-    let cancellation = CancellationToken::new();
     let http_config =
         StreamableHttpServerConfig::default().with_cancellation_token(cancellation.child_token());
 

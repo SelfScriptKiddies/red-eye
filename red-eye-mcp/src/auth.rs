@@ -14,9 +14,12 @@ use tokio::sync::Semaphore;
 //      AND every call, so revocation bites immediately; backend outage
 //      fails closed),
 //   3. rate limit per token and per source address,
-//   4. bound session count, body size and JSON depth,
-//   5. publish the identity as a request extension the handler reads
-//      (rmcp forwards request Parts into the RequestContext).
+//   4. bound body size and JSON depth, reject bad JSON-RPC envelopes,
+//   5. bound session count (after the bearer, so anonymous callers
+//      cannot fill the table),
+//   6. GET answers the event stream; other methods publish the identity
+//      extension the handler reads (rmcp forwards request Parts into
+//      the RequestContext).
 // No failure path opens the door; errors are generic JSON, never echoes.
 
 #[derive(Debug, Clone)]
@@ -32,6 +35,7 @@ pub struct AppState {
     pub rate_addr: RateLimiter,
     pub sessions: SessionTracker,
     pub permits: Arc<Semaphore>,
+    pub shutdown: tokio_util::sync::CancellationToken,
 }
 
 use crate::state::{RateLimiter, SessionTracker, token_hash};
@@ -49,6 +53,35 @@ fn deny_rate_limited(message: &str, retry_after_secs: u64) -> Response {
         axum::Json(json!({"error": message})),
     )
         .into_response()
+}
+
+// Bad envelopes never reach the MCP service: the JSON-RPC 2.0 transport
+// is one object per POST with the exact version string.
+pub fn envelope_error(body: &serde_json::Value) -> Option<serde_json::Value> {
+    let why = match body {
+        serde_json::Value::Array(_) => {
+            "JSON-RPC batches are not supported; send one request per POST"
+        }
+        serde_json::Value::Object(map)
+            if map.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") =>
+        {
+            "jsonrpc must be \"2.0\""
+        }
+        _ => return None,
+    };
+    let id = match body.get("id") {
+        Some(v) if v.is_i64() || v.is_u64() || v.is_string() => v.clone(),
+        _ => serde_json::Value::Null,
+    };
+    Some(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {"code": -32600, "message": format!("Invalid Request: {}", why)}
+    }))
+}
+
+pub fn rpc_error_response(error: serde_json::Value) -> Response {
+    axum::Json(error).into_response()
 }
 
 // nginx is the only loopback caller and it sets the header from the real
@@ -108,21 +141,6 @@ pub async fn middleware(
         }
     }
 
-    // Session admission: unknown sessions must pass initialize; known
-    // ones refresh; a full tracker rejects new sessions with 429.
-    let session_header = req
-        .headers()
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .filter(|sid| {
-            sid.len() <= 128 && sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        });
-    if let Some(sid) = session_header
-        && state.sessions.touch(sid) == Some(false)
-    {
-        return deny(StatusCode::TOO_MANY_REQUESTS, "session limit reached");
-    }
-
     // Bearer validation (backend roundtrip, fail closed on outage).
     let Some(auth_header) = req
         .headers()
@@ -176,23 +194,53 @@ pub async fn middleware(
         return deny_rate_limited("rate limit exceeded for address", retry_after_secs);
     }
 
-    // Buffer the body once (DefaultBodyLimit caps size): JSON depth and
-    // envelope sanity happen here so malformed JSON-RPC dies at the gate
-    // without reaching the service.
+    // Buffer the body once (DefaultBodyLimit caps size): JSON depth,
+    // envelope sanity and session admission happen here so malformed
+    // JSON-RPC dies at the gate without reaching the service.
     let (mut parts, body) = req.into_parts();
     let bytes = match axum::body::to_bytes(body, crate::config::MAX_BODY_BYTES).await {
         Ok(b) => b,
         Err(_) => return deny(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
     };
+    let mut parsed = None;
     if !bytes.is_empty() {
         match serde_json::from_slice::<serde_json::Value>(&bytes) {
             Ok(v) => {
                 if crate::tools::json_depth(&v) > crate::config::MAX_JSON_DEPTH {
                     return deny(StatusCode::BAD_REQUEST, "request body nesting too deep");
                 }
+                parsed = Some(v);
             }
             Err(_) => return deny(StatusCode::BAD_REQUEST, "malformed JSON-RPC request"),
         }
+    }
+    if parts.method == axum::http::Method::POST
+        && let Some(err) = parsed.as_ref().and_then(envelope_error)
+    {
+        return rpc_error_response(err);
+    }
+
+    // Session admission: unknown sessions must pass initialize; known
+    // ones refresh; a full tracker rejects new sessions with 429. It
+    // runs after the bearer so an anonymous caller cannot fill the
+    // table.
+    let session_header = parts
+        .headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|sid| {
+            sid.len() <= 128 && sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        });
+    if let Some(sid) = session_header
+        && state.sessions.touch(sid) == Some(false)
+    {
+        return deny(StatusCode::TOO_MANY_REQUESTS, "session limit reached");
+    }
+
+    // GET answers the event stream directly; the rmcp service only
+    // speaks POST.
+    if parts.method == axum::http::Method::GET {
+        return crate::sse::open(state.shutdown.clone());
     }
 
     let auth = AuthContext {
@@ -282,6 +330,138 @@ mod tests {
             .await
             .unwrap();
         assert!(String::from_utf8_lossy(&body).contains("rate limit exceeded for token"));
+    }
+
+    #[test]
+    fn envelope_error_rejects_wrong_version() {
+        let err = envelope_error(&json!({"jsonrpc": "1.0", "id": 1, "method": "ping"}))
+            .expect("wrong version must be rejected");
+        assert_eq!(err["error"]["code"], -32600);
+        assert_eq!(err["id"], 1);
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("2.0"))
+        );
+    }
+
+    #[test]
+    fn envelope_error_rejects_missing_version() {
+        let err = envelope_error(&json!({})).expect("missing version must be rejected");
+        assert_eq!(err["error"]["code"], -32600);
+        assert!(err["id"].is_null());
+    }
+
+    #[test]
+    fn envelope_error_rejects_batches() {
+        let err = envelope_error(&json!([{"jsonrpc": "2.0", "id": 1, "method": "ping"}]))
+            .expect("batches must be rejected");
+        assert_eq!(err["id"], serde_json::Value::Null);
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("batches"))
+        );
+    }
+
+    #[test]
+    fn envelope_error_accepts_a_valid_envelope() {
+        assert!(envelope_error(&json!({"jsonrpc": "2.0", "id": 7, "method": "ping"})).is_none());
+        assert!(
+            envelope_error(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+                .is_none()
+        );
+    }
+
+    fn backend(url: &str) -> crate::backend::BackendClient {
+        crate::backend::BackendClient::new(&crate::config::Config {
+            backend_url: url.to_string(),
+            service_token: "test-token".to_string(),
+            mode: crate::config::Mode::ReadOnly,
+            bind: String::new(),
+            public_url: None,
+            limits: crate::config::DEFAULT_LIMITS,
+        })
+        .unwrap()
+    }
+
+    // Canned backend: 200 on the authz endpoint, counted requests.
+    async fn stub_backend(hits: Arc<std::sync::atomic::AtomicUsize>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = "{\"token_id\":1,\"capability\":\"read_only\",\"name\":\"t\"}";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://{}", addr)
+    }
+
+    #[tokio::test]
+    async fn middleware_rejects_query_token_before_the_stream() {
+        use axum::routing::get;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tower::ServiceExt;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let state = Arc::new(AppState {
+            backend: Arc::new(backend(&stub_backend(hits.clone()).await)),
+            rate_token: RateLimiter::new(
+                crate::config::DEFAULT_LIMITS.rate_per_token,
+                crate::config::DEFAULT_LIMITS.rate_window_secs,
+            ),
+            rate_addr: RateLimiter::new(
+                crate::config::DEFAULT_LIMITS.rate_per_addr,
+                crate::config::DEFAULT_LIMITS.rate_window_secs,
+            ),
+            sessions: SessionTracker::new(
+                crate::config::DEFAULT_LIMITS.session_idle_secs,
+                crate::config::DEFAULT_LIMITS.max_sessions,
+            ),
+            permits: Arc::new(Semaphore::new(4)),
+            shutdown: tokio_util::sync::CancellationToken::new(),
+        });
+
+        // The stream handler answers 200; reaching it would mean the
+        // query-string rejection never fired.
+        let app = axum::Router::new()
+            .route("/mcp", get(|| async { "next" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                middleware,
+            ))
+            .with_state(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/mcp?token=x")
+                    .header("authorization", "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        // The query check runs before bearer validation: the stub never
+        // even sees the authz roundtrip.
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 
     #[test]
