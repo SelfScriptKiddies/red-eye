@@ -31,6 +31,7 @@ interface StreamRowProps {
     addHeaderFilter: (_name: string, _value: string) => void;
     onCopyLink: (_url: string) => void;
     tagColors: Record<string, number>;
+    flagTagNames: string[];
 }
 
 // Stream src/dst ips come CIDR-styled from the API ("10.0.0.1/32"); the
@@ -40,7 +41,7 @@ const stripCidr = (ip?: unknown): string => String(ip ?? '').replace(/\/\d+$/, '
 // index/style/ariaAttributes are injected by react-window at render time;
 // they must NOT be part of the rowProps object the library type-checks, so
 // they are declared optional here.
-function StreamRow({ index = 0, style, streams, selectedStreamIds, handleStreamClick, handleFavoriteToggle, addHeaderFilter, onCopyLink, tagColors }: StreamRowProps & { index?: number; style?: CSSProperties; ariaAttributes?: object }) {
+function StreamRow({ index = 0, style, streams, selectedStreamIds, handleStreamClick, handleFavoriteToggle, addHeaderFilter, onCopyLink, tagColors, flagTagNames }: StreamRowProps & { index?: number; style?: CSSProperties; ariaAttributes?: object }) {
     const stream = streams[index];
     if (!stream) return null;
     return (
@@ -74,6 +75,7 @@ function StreamRow({ index = 0, style, streams, selectedStreamIds, handleStreamC
                 }}
                 tagColors={tagColors}
                 onCopyLink={onCopyLink}
+                flagTagNames={flagTagNames}
             />
         </div>
     );
@@ -504,6 +506,10 @@ export function PacketsPage() {
     // Stable rowProps so react-window rows (and the React.memo'd cards) don't
     // re-render on unrelated parent updates.
     const copyCardLink = useCallback((url: string) => copyText(url), []);
+    const flagTagNames = useMemo(
+        () => tagsArray.filter((t: any) => t.action === 'flag').map((t: any) => String(t.name)),
+        [tagsArray]
+    );
     const streamRowProps = useMemo(() => ({
         streams: filteredStreams,
         selectedStreamIds,
@@ -512,7 +518,8 @@ export function PacketsPage() {
         addHeaderFilter,
         onCopyLink: copyCardLink,
         tagColors,
-    }), [filteredStreams, selectedStreamIds, handleStreamClick, handleFavoriteToggle, addHeaderFilter, copyCardLink, tagColors]);
+        flagTagNames,
+    }), [filteredStreams, selectedStreamIds, handleStreamClick, handleFavoriteToggle, addHeaderFilter, copyCardLink, tagColors, flagTagNames]);
 
     // Stabilized packet-card callbacks. Previously these were inline arrows
     // inside PacketRow — new identities every render broke memo(PacketCard),

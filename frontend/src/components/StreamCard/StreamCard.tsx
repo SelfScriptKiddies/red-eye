@@ -4,6 +4,7 @@ import moment from 'moment';
 import { StreamSign } from "../StreamSign"
 import { formatBytes, retentionBadge } from '../../lib/favoriteRetention';
 import { buildPacketsUrl } from '../../lib/streamsLink';
+import { tagLabel } from './tagLabel';
 
 interface StreamCardProps {
     streamObj: any;
@@ -14,9 +15,10 @@ interface StreamCardProps {
     onIpBan?: (_ip: string) => void;
     onCopyLink?: (_url: string) => void;
     tagColors?: Record<string, number>;
+    flagTagNames?: string[];
 }
 
-export const StreamCard = memo(function StreamCard({ streamObj, selected, onStreamClick, onFavoriteToggle, onIpFilter, onIpBan, onCopyLink, tagColors = {} }: StreamCardProps) {
+export const StreamCard = memo(function StreamCard({ streamObj, selected, onStreamClick, onFavoriteToggle, onIpFilter, onIpBan, onCopyLink, tagColors = {}, flagTagNames }: StreamCardProps) {
     let containsFlag = streamObj.tags.includes("flag") || streamObj.tags.includes("Flag");
     const isFavorite = !!streamObj.favorite;
     const badge = retentionBadge(isFavorite, streamObj.retention_state, streamObj.archive_error);
@@ -103,21 +105,46 @@ export const StreamCard = memo(function StreamCard({ streamObj, selected, onStre
                 <p>
                     <StreamSign incoming={streamObj.incoming} containsFlag={containsFlag} />
                     {(() => {
-                        // Aggregate tag counts
-                        const counts: Record<string, number> = {};
-                        for (const t of streamObj.tags) counts[t] = (counts[t] || 0) + 1;
-                        return Object.entries(counts).map(([tagName, count]) => {
-                            const tagColor = getTagColor(tagName);
+                        // Counts come from the backend tag_stats; the
+                        // fallback keeps rendering bare tag names.
+                        const stats: { name: string; count?: number; direction?: string; first_packet_id?: number | null }[] =
+                            Array.isArray(streamObj.tag_stats) && streamObj.tag_stats.length > 0
+                                ? streamObj.tag_stats.map((s: any) => ({
+                                      name: String(s.name),
+                                      count: typeof s.count === 'number' ? s.count : undefined,
+                                      direction: typeof s.direction === 'string' ? s.direction : undefined,
+                                      first_packet_id: s.first_packet_id ?? null,
+                                  }))
+                                : (streamObj.tags ?? []).map((t: string) => ({ name: t, count: 1 }));
+                        return stats.map((stat) => {
+                            const tagColor = getTagColor(stat.name);
+                            const glow = {
+                                color: 'white',
+                                textShadow: `0 0 5px ${tagColor}, 0 0 5px ${tagColor}, 0 0 5px ${tagColor}`
+                            };
+                            const direction = flagTagNames?.includes(stat.name) ? stat.direction : undefined;
+                            const badge = direction ? (
+                                <span className={`tag-direction-${direction}`}>{direction}</span>
+                            ) : null;
+                            if (stat.first_packet_id != null) {
+                                return (
+                                    <a
+                                        key={stat.name}
+                                        className="tag noselect stream-tag-link"
+                                        href={buildPacketsUrl(window.location.origin, {
+                                            streams: [streamObj.id],
+                                            packet: Number(stat.first_packet_id),
+                                        })}
+                                    >
+                                        <span style={glow}>{tagLabel(stat.name, stat.count)}</span>
+                                        {badge}
+                                    </a>
+                                );
+                            }
                             return (
-                                <span
-                                    key={tagName}
-                                    className="tag noselect"
-                                    style={{
-                                        color: 'white',
-                                        textShadow: `0 0 5px ${tagColor}, 0 0 5px ${tagColor}, 0 0 5px ${tagColor}`
-                                    }}
-                                >
-                                    {tagName}{count > 1 ? ` ×${count}` : ''}
+                                <span key={stat.name} className="tag noselect" style={glow}>
+                                    {tagLabel(stat.name, stat.count)}
+                                    {badge}
                                 </span>
                             );
                         });
