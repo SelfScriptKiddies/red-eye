@@ -338,10 +338,11 @@ pub fn catalog() -> Vec<ToolDef> {
                 "properties": {
                     "name": {"type": "string", "maxLength": 255},
                     "color": {"type": "integer", "minimum": 0, "maximum": 360},
-                    "template_type": {"type": "string", "enum": ["regex", "substr", "bsubstr"]},
-                    "template": {"type": "string", "maxLength": 255},
+                    "template_type": {"type": "string", "enum": ["regex", "substr", "bsubstr", "expression"]},
+                    "template": {"type": "string", "maxLength": 255, "description": "payload pattern; empty for expression"},
                     "direction": {"type": "string", "enum": ["in", "out", "both"]},
                     "special_type": {"type": "string", "enum": ["flag", "alert", "block", "block_conn", "favorite"]},
+                    "expression_source": {"type": "string", "maxLength": 4096},
                     "expected_revision": {"type": "integer"},
                     "confirm": {"type": "boolean"},
                     "reason": {"type": "string", "maxLength": 500}
@@ -359,10 +360,11 @@ pub fn catalog() -> Vec<ToolDef> {
                     "filter_id": {"type": "integer"},
                     "name": {"type": "string", "maxLength": 255},
                     "color": {"type": "integer", "minimum": 0, "maximum": 360},
-                    "template_type": {"type": "string", "enum": ["regex", "substr", "bsubstr"]},
-                    "template": {"type": "string", "maxLength": 255},
+                    "template_type": {"type": "string", "enum": ["regex", "substr", "bsubstr", "expression"]},
+                    "template": {"type": "string", "maxLength": 255, "description": "payload pattern; empty for expression"},
                     "direction": {"type": "string", "enum": ["in", "out", "both"]},
                     "special_type": {"type": "string", "enum": ["flag", "alert", "block", "block_conn", "favorite"]},
+                    "expression_source": {"type": "string", "maxLength": 4096},
                     "enabled": {"type": "boolean"},
                     "expected_revision": {"type": "integer"},
                     "confirm": {"type": "boolean"},
@@ -827,6 +829,7 @@ pub async fn dispatch_mutation(
                 "template",
                 "direction",
                 "special_type",
+                "expression_source",
             ] {
                 if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
                     body[k] = v.clone();
@@ -843,6 +846,7 @@ pub async fn dispatch_mutation(
                 "template",
                 "direction",
                 "special_type",
+                "expression_source",
                 "enabled",
             ] {
                 if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
@@ -1015,5 +1019,28 @@ mod tests {
         let base = json!({"db": true});
         assert_eq!(with_health_mode(base.clone(), true)["mode"], "read_only");
         assert_eq!(with_health_mode(base, false)["mode"], "full_control");
+    }
+
+    #[test]
+    fn create_filter_schema_accepts_expressions() {
+        let def = catalog()
+            .into_iter()
+            .find(|t| t.name == "create_filter")
+            .unwrap();
+        assert_eq!(
+            def.schema["properties"]["template_type"]["enum"],
+            json!(["regex", "substr", "bsubstr", "expression"])
+        );
+        assert_eq!(
+            def.schema["properties"]["expression_source"]["maxLength"],
+            json!(4096)
+        );
+        assert!(
+            def.schema["properties"]["template"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("expression"),
+            "template description must mention expression"
+        );
     }
 }
