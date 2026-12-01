@@ -1,3 +1,4 @@
+use crate::batch_flusher::StreamTagUpsert;
 use crate::configuration::ApplicationConfig;
 use crate::ethernet::{IpVersion, PacketInfo, Protocol};
 use crate::process_packet::Direction;
@@ -1073,30 +1074,90 @@ impl DB {
             .map(|r| r.rows_affected())
     }
 
-    /// Batch upsert distinct (stream_id, tag_name) pairs into stream_tag.
-    /// Maintains the per-stream tag list INCREMENTALLY so the streams list
-    /// never recomputes the tag x packets join (the old materialized view).
-    /// Dedup by PK + ON CONFLICT DO NOTHING keeps this cheap and idempotent.
-    pub async fn insert_stream_tags_batch(&self, pairs: &[(usize, String)]) -> Result<(), Error> {
-        if pairs.is_empty() {
+    /// Batch upsert per-(stream, tag) rows into stream_tag, accumulating
+    /// the trigger counts across flushes. Maintains the per-stream tag
+    /// list INCREMENTALLY so the streams list never recomputes the tag x
+    /// packets join (the old materialized view).
+    pub async fn upsert_stream_tags(&self, rows: &[StreamTagUpsert]) -> Result<(), Error> {
+        if rows.is_empty() {
             return Ok(());
         }
 
-        let mut query = String::from("INSERT INTO stream_tag (stream_id, tag_name) VALUES ");
-        for (i, _) in pairs.iter().enumerate() {
+        let mut query = String::from(
+            "INSERT INTO stream_tag (stream_id, tag_name, count, first_packet_id, last_seen, in_count, out_count) VALUES ",
+        );
+        for (i, _) in rows.iter().enumerate() {
             if i > 0 {
                 query.push_str(", ");
             }
-            let base = i * 2;
-            query.push_str(&format!("(${}::bigint, ${}::text)", base + 1, base + 2));
+            let base = i * 7;
+            query.push_str(&format!(
+                "(${}::bigint, ${}::text, ${}::bigint, ${}::bigint, ${}::bigint, ${}::bigint, ${}::bigint)",
+                base + 1,
+                base + 2,
+                base + 3,
+                base + 4,
+                base + 5,
+                base + 6,
+                base + 7
+            ));
         }
-        query.push_str(" ON CONFLICT (stream_id, tag_name) DO NOTHING");
+        query.push_str(
+            " ON CONFLICT (stream_id, tag_name) DO UPDATE SET count = stream_tag.count + EXCLUDED.count, first_packet_id = COALESCE(stream_tag.first_packet_id, EXCLUDED.first_packet_id), last_seen = GREATEST(stream_tag.last_seen, EXCLUDED.last_seen), in_count = stream_tag.in_count + EXCLUDED.in_count, out_count = stream_tag.out_count + EXCLUDED.out_count",
+        );
 
         let mut q = sqlx::query(&query);
-        for (stream_id, tag_name) in pairs {
-            q = q.bind(*stream_id as i64).bind(tag_name);
+        for row in rows {
+            q = q
+                .bind(row.stream_id as i64)
+                .bind(&row.tag_name)
+                .bind(row.count)
+                .bind(row.first_packet_id)
+                .bind(row.last_seen)
+                .bind(row.in_count)
+                .bind(row.out_count);
         }
         q.execute(&self.pgpool).await.map(|_| ())
+    }
+
+    /// Batch upsert per-tag direction totals into tag_match_counter.
+    /// 100 tags per statement (200 rows) keeps the bind count small and
+    /// each chunk independently retryable.
+    pub async fn upsert_tag_match_counters(
+        &self,
+        rows: &[(String, i64, i64)],
+    ) -> Result<(), Error> {
+        for chunk in rows.chunks(100) {
+            let mut query =
+                String::from("INSERT INTO tag_match_counter (tag_name, direction, count) VALUES ");
+            for (i, _) in chunk.iter().enumerate() {
+                if i > 0 {
+                    query.push_str(", ");
+                }
+                let base = i * 3;
+                query.push_str(&format!(
+                    "(${}::text, 'in', ${}::bigint), (${}::text, 'out', ${}::bigint)",
+                    base + 1,
+                    base + 2,
+                    base + 3,
+                    base + 4
+                ));
+            }
+            query.push_str(
+                " ON CONFLICT (tag_name, direction) DO UPDATE SET count = tag_match_counter.count + EXCLUDED.count",
+            );
+
+            let mut q = sqlx::query(&query);
+            for (tag_name, in_count, out_count) in chunk {
+                q = q
+                    .bind(tag_name)
+                    .bind(*in_count)
+                    .bind(tag_name)
+                    .bind(*out_count);
+            }
+            q.execute(&self.pgpool).await.map(|_| ())?;
+        }
+        Ok(())
     }
 
     /// Load all proto files grouped by service_id.
