@@ -517,6 +517,22 @@ pub fn needs_dryrun(tool: &str) -> bool {
     )
 }
 
+/// Health output names the process mode so the operator reading the tool
+/// result can tell what the session allows.
+pub fn with_health_mode(mut value: Value, mode_read_only: bool) -> Value {
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "mode".to_string(),
+            json!(if mode_read_only {
+                "read_only"
+            } else {
+                "full_control"
+            }),
+        );
+    }
+    value
+}
+
 pub async fn stream_summary(backend: &BackendClient, stream_id: i64) -> Result<Value, String> {
     wrap(backend.stream_summary(stream_id).await)
 }
@@ -936,5 +952,12 @@ mod tests {
         assert!(validate_args(Some(&deep_map)).is_err());
         let ok = json!({"stream_id": 1}).as_object().unwrap().clone();
         assert!(validate_args(Some(&ok)).is_ok());
+    }
+
+    #[test]
+    fn health_result_names_the_mode() {
+        let base = json!({"db": true});
+        assert_eq!(with_health_mode(base.clone(), true)["mode"], "read_only");
+        assert_eq!(with_health_mode(base, false)["mode"], "full_control");
     }
 }

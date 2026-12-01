@@ -9,7 +9,9 @@ use rmcp::{ErrorData as McpError, ServerHandler};
 
 use crate::auth::AuthContext;
 use crate::state::DryRunStore;
-use crate::tools::{ToolClass, catalog, dispatch_mutation, dispatch_read, validate_args};
+use crate::tools::{
+    ToolClass, catalog, dispatch_mutation, dispatch_read, validate_args, with_health_mode,
+};
 
 use serde_json::Value;
 
@@ -126,9 +128,12 @@ impl ServerHandler for SocMcpServer {
         };
 
         match result {
-            Ok(value) => {
+            Ok(mut value) => {
                 if class == ToolClass::Mutation {
                     crate::audit::mutation_result(&auth, &name, "ok", "");
+                }
+                if name == "get_component_health" {
+                    value = with_health_mode(value, self.mode_read_only);
                 }
                 // Structured JSON plus the same JSON as text: bounded
                 // clients can read either.

@@ -70,8 +70,12 @@ async fn main() {
         shutdown: cancellation.clone(),
     });
 
-    let http_config =
-        StreamableHttpServerConfig::default().with_cancellation_token(cancellation.child_token());
+    let http_config = StreamableHttpServerConfig::default()
+        .with_allowed_hosts(config::allowed_hosts(
+            config.public_url.as_deref(),
+            &config.bind,
+        ))
+        .with_cancellation_token(cancellation.child_token());
 
     let server = handler::SocMcpServer {
         backend: backend.clone(),

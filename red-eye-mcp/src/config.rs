@@ -142,6 +142,29 @@ pub fn backend_timeout() -> Duration {
     Duration::from_secs(BACKEND_TIMEOUT_SECS)
 }
 
+// Host check stays meaningful: wildcard bind names are never accepted,
+// otherwise any Host header would pass while nothing is pinned down.
+pub fn allowed_hosts(public_url: Option<&str>, bind: &str) -> Vec<String> {
+    let mut hosts = vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "::1".to_string(),
+    ];
+    if let Some(host) = public_url
+        .and_then(|u| url::Url::parse(u).ok())
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .filter(|h| !h.is_empty())
+    {
+        hosts.push(host);
+    }
+    let bind_host = bind.rsplit_once(':').map(|(h, _)| h).unwrap_or(bind);
+    if !bind_host.is_empty() && bind_host != "0.0.0.0" && bind_host != "::" {
+        hosts.push(bind_host.to_string());
+    }
+    hosts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,5 +212,21 @@ mod tests {
             let err = Limits::from_lookup(get).unwrap_err();
             assert!(err.contains("MCP_RATE_LIMIT_ADDR"), "err: {}", err);
         }
+    }
+
+    #[test]
+    fn allowed_hosts_include_public_origin_and_bind() {
+        let hosts = allowed_hosts(Some("https://analyzer.example.test/ui"), "0.0.0.0:8081");
+        assert!(hosts.contains(&"analyzer.example.test".to_string()));
+        assert!(hosts.contains(&"localhost".to_string()));
+        assert!(hosts.contains(&"127.0.0.1".to_string()));
+        assert!(hosts.contains(&"::1".to_string()));
+        assert!(!hosts.contains(&"0.0.0.0".to_string()));
+    }
+
+    #[test]
+    fn allowed_hosts_keep_a_specific_bind_host() {
+        let hosts = allowed_hosts(None, "10.0.0.5:8081");
+        assert!(hosts.contains(&"10.0.0.5".to_string()));
     }
 }
