@@ -119,6 +119,8 @@ impl ServerHandler for SocMcpServer {
         let result = if class == ToolClass::ReadOnly {
             if name == "get_selected_streams" {
                 self.selected_streams(&auth, &args).await
+            } else if name == "parse_url" || name == "make_url" {
+                crate::urls::run_tool(&name, &args, self.public_url.as_deref()).await
             } else {
                 dispatch_read(&self.backend, &name, &args).await
             }
@@ -134,6 +136,9 @@ impl ServerHandler for SocMcpServer {
                 }
                 if name == "get_component_health" {
                     value = with_health_mode(value, self.mode_read_only);
+                }
+                if class == ToolClass::ReadOnly && name != "parse_url" && name != "make_url" {
+                    crate::urls::decorate(&name, &mut value, self.public_url.as_deref());
                 }
                 // Structured JSON plus the same JSON as text: bounded
                 // clients can read either.

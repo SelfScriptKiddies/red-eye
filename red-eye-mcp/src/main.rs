@@ -7,6 +7,7 @@ mod sse;
 mod state;
 mod streams;
 mod tools;
+mod urls;
 
 use std::net::SocketAddr;
 use std::sync::Arc;

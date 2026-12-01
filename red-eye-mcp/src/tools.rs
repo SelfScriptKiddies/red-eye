@@ -194,6 +194,34 @@ pub fn catalog() -> Vec<ToolDef> {
                 "required": ["url"]
             }),
         },
+        ToolDef {
+            name: "parse_url",
+            description: "Parse a Red Eye packets link into its parameters: service (id or name), streams (ids), tag (name or id), from and to (unix seconds) and packet id. The link must be http(s) on the configured MCP_PUBLIC_URL origin when one is configured; unknown query parameters are ignored.",
+            class: ToolClass::ReadOnly,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "maxLength": 2048, "description": "link copied from the Red Eye UI"}
+                },
+                "required": ["url"]
+            }),
+        },
+        ToolDef {
+            name: "make_url",
+            description: "Build a Red Eye packets link in the canonical parameter order (service, streams, tag, from, to, packet; absent ones omitted). At most 25 streams; packet needs exactly one stream. Requires MCP_PUBLIC_URL.",
+            class: ToolClass::ReadOnly,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "service": {"type": ["string", "integer"], "description": "service id or exact name"},
+                    "streams": {"type": "array", "items": {"type": "integer"}, "maxItems": 25},
+                    "tag": {"type": ["string", "integer"], "description": "tag name or id"},
+                    "from": {"type": "integer", "description": "unix seconds"},
+                    "to": {"type": "integer", "description": "unix seconds"},
+                    "packet": {"type": "integer", "description": "packet id; needs exactly one stream"}
+                }
+            }),
+        },
         // ----- Full-control mutations: listed only for full_control
         // tokens in a full_control process; the backend re-checks the
         // service credential scope independently. -----
@@ -857,7 +885,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_contains_the_exact_read_only_thirteen() {
+    fn catalog_contains_the_exact_read_only_fifteen() {
         let read: Vec<&str> = catalog()
             .iter()
             .filter(|t| t.class == ToolClass::ReadOnly)
@@ -877,6 +905,8 @@ mod tests {
             "get_soc_result",
             "get_component_health",
             "get_selected_streams",
+            "parse_url",
+            "make_url",
         ];
         assert_eq!(read, expected);
         let def = catalog()
