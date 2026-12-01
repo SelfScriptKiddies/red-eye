@@ -23,6 +23,8 @@ pub struct FixturePacket {
     pub service_id: u64,
     pub agent_id: &'static str,
     pub timestamp: u64,
+    pub ttl: u64,
+    pub stream_packet_count: u64,
 }
 
 pub struct FixtureCase {
@@ -55,6 +57,8 @@ impl FixturePacket {
             service_id: self.service_id,
             agent_id: self.agent_id,
             timestamp: self.timestamp,
+            ttl: self.ttl,
+            stream_packet_count: self.stream_packet_count,
         }
     }
 }
@@ -75,6 +79,8 @@ const BASE: FixturePacket = FixturePacket {
     service_id: 7,
     agent_id: "agent-alpha",
     timestamp: 1_700_000_000,
+    ttl: 64,
+    stream_packet_count: 0,
 };
 
 macro_rules! packet_like {
@@ -270,6 +276,32 @@ pub fn fixtures() -> Vec<FixtureCase> {
                 BASE,
                 payload: &[0u8, 1, b'b', b'i', b'n', b'a', b'r', b'y', 0xff]
             },
+            expected: true,
+            expect_compile_error: false,
+            expect_eval_error: false,
+        },
+        // regex_match over bytes (payload) and strings (IP field).
+        FixtureCase {
+            name: "regex_match_matches_payload_and_strings",
+            source: "regex_match(payload, \"flag\\\\{[a-z0-9]+\\\\}\") || regex_match(src_ip, \"^10\\\\.10\\\\.\")",
+            packet: BASE,
+            expected: true,
+            expect_compile_error: false,
+            expect_eval_error: false,
+        },
+        FixtureCase {
+            name: "regex_match_misses",
+            source: "regex_match(payload, \"nothere[0-9]+\")",
+            packet: BASE,
+            expected: false,
+            expect_compile_error: false,
+            expect_eval_error: false,
+        },
+        // ttl and stream_packet_count compare as plain uints.
+        FixtureCase {
+            name: "ttl_and_stream_packet_count_compare_as_uints",
+            source: "ttl == 64 && stream_packet_count == 0",
+            packet: BASE,
             expected: true,
             expect_compile_error: false,
             expect_eval_error: false,

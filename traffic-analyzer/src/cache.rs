@@ -3,6 +3,7 @@ use crate::proto_schema::ProtoSchema;
 use dashmap::DashMap;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
 pub mod services;
@@ -36,6 +37,9 @@ pub struct Cache {
     /// SYN on the same tuple, waiting for the batch flusher to run the
     /// deferred `UPDATE stream SET active = false`.
     closed_streams: Arc<DashMap<usize, ()>>,
+    /// Per-stream data-packet position counter for the DSL's
+    /// stream_packet_count; entries die with the stream's cache entry.
+    stream_packet_counts: Arc<DashMap<usize, AtomicU64>>,
 }
 
 impl Cache {
@@ -48,6 +52,7 @@ impl Cache {
             agent_registry: Arc::new(RwLock::new(HashMap::new())),
             syn_pending: Arc::new(DashMap::new()),
             closed_streams: Arc::new(DashMap::new()),
+            stream_packet_counts: Arc::new(DashMap::new()),
         }
     }
 
@@ -117,6 +122,22 @@ impl Cache {
         }
     }
 
+    /// 1-based position of the current packet within its stream, for the
+    /// DSL's stream_packet_count field.
+    pub fn bump_stream_packets(&self, stream_id: usize) -> u64 {
+        let counter = self
+            .stream_packet_counts
+            .entry(stream_id)
+            .or_insert(AtomicU64::new(0));
+        counter.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Drop a stream's counter with the stream's cache entry (a retired
+    /// tuple never accumulates packets again).
+    pub fn clear_stream_packets(&self, stream_id: usize) {
+        self.stream_packet_counts.remove(&stream_id);
+    }
+
     pub fn cleanup_unused_locks(&self) {
         let keys_to_remove: Vec<String> = self
             .stream_locks
@@ -132,5 +153,25 @@ impl Cache {
         for key in keys_to_remove {
             self.stream_locks.remove(&key);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_packet_counter_increments_and_clears() {
+        let cache = Cache::new(60);
+        assert_eq!(cache.bump_stream_packets(7), 1);
+        assert_eq!(cache.bump_stream_packets(7), 2);
+        // Another stream counts independently.
+        assert_eq!(cache.bump_stream_packets(8), 1);
+        cache.clear_stream_packets(7);
+        assert_eq!(
+            cache.bump_stream_packets(7),
+            1,
+            "the counter starts over after the clear"
+        );
     }
 }

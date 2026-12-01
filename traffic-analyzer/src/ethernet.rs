@@ -43,6 +43,9 @@ pub struct PacketInfo {
     pub ip_version: IpVersion,
     pub stream_id: Option<usize>,
     pub tcp_flags: TcpFlagsBits,
+    /// IPv4 TTL or IPv6 hop limit: needed per packet for filters and
+    /// storage, so it is read once here during the IP parse.
+    pub ttl: u8,
 }
 
 /// Plain SYN (SYN without ACK) opens a TCP connection: the initiator's
@@ -92,6 +95,7 @@ fn process_ipv4_packet(packet_data: &[u8], timestamp: (u64, u64)) -> Option<Pack
     if let Some(ipv4_packet) = Ipv4Packet::new(packet_data) {
         let src_ip = IpAddr::V4(ipv4_packet.get_source());
         let dst_ip = IpAddr::V4(ipv4_packet.get_destination());
+        let ttl = ipv4_packet.get_ttl();
 
         match ipv4_packet.get_next_level_protocol() {
             IpNextHeaderProtocols::Tcp => {
@@ -101,6 +105,7 @@ fn process_ipv4_packet(packet_data: &[u8], timestamp: (u64, u64)) -> Option<Pack
                     src_ip,
                     dst_ip,
                     IpVersion::IPv4,
+                    ttl,
                 );
             }
             IpNextHeaderProtocols::Udp => {
@@ -110,6 +115,7 @@ fn process_ipv4_packet(packet_data: &[u8], timestamp: (u64, u64)) -> Option<Pack
                     src_ip,
                     dst_ip,
                     IpVersion::IPv4,
+                    ttl,
                 );
             }
             _ => {
@@ -131,6 +137,7 @@ fn process_ipv6_packet(packet_data: &[u8], timestamp: (u64, u64)) -> Option<Pack
     if let Some(ipv6_packet) = Ipv6Packet::new(packet_data) {
         let src_ip = IpAddr::V6(ipv6_packet.get_source());
         let dst_ip = IpAddr::V6(ipv6_packet.get_destination());
+        let ttl = ipv6_packet.get_hop_limit();
 
         match ipv6_packet.get_next_header() {
             IpNextHeaderProtocols::Tcp => {
@@ -140,6 +147,7 @@ fn process_ipv6_packet(packet_data: &[u8], timestamp: (u64, u64)) -> Option<Pack
                     src_ip,
                     dst_ip,
                     IpVersion::IPv6,
+                    ttl,
                 );
             }
             IpNextHeaderProtocols::Udp => {
@@ -149,6 +157,7 @@ fn process_ipv6_packet(packet_data: &[u8], timestamp: (u64, u64)) -> Option<Pack
                     src_ip,
                     dst_ip,
                     IpVersion::IPv6,
+                    ttl,
                 );
             }
             _ => {
@@ -172,6 +181,7 @@ fn process_tcp_packet(
     src_ip: IpAddr,
     dst_ip: IpAddr,
     ip_version: IpVersion,
+    ttl: u8,
 ) -> Option<PacketInfo> {
     if let Some(tcp_packet) = TcpPacket::new(packet_data) {
         let src_port = tcp_packet.get_source();
@@ -200,6 +210,7 @@ fn process_tcp_packet(
                 ip_version: ip_version,
                 stream_id: None,
                 tcp_flags: flags,
+                ttl,
             });
         }
     } else {
@@ -215,6 +226,7 @@ fn process_udp_packet(
     src_ip: IpAddr,
     dst_ip: IpAddr,
     ip_version: IpVersion,
+    ttl: u8,
 ) -> Option<PacketInfo> {
     if let Some(udp_packet) = UdpPacket::new(packet_data) {
         let src_port = udp_packet.get_source();
@@ -235,6 +247,7 @@ fn process_udp_packet(
                 ip_version: ip_version,
                 stream_id: None,
                 tcp_flags: 0,
+                ttl,
             });
         }
     } else {

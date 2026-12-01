@@ -35,6 +35,10 @@ pub struct FilterContext<'a> {
     /// "TCP" or "UDP"
     pub protocol: &'a str,
     pub timestamp_secs: u64,
+    /// IPv4 TTL / IPv6 hop limit.
+    pub ttl: u64,
+    /// 1-based data-packet position within the stream.
+    pub stream_packet_count: u64,
     /// Wall clock, epoch millis (expiry checks).
     pub now_ms: u64,
 }
@@ -425,6 +429,8 @@ pub fn apply_filters(ctx: &FilterContext<'_>) -> Vec<FilterMatch> {
                         service_id: ctx.service_id,
                         agent_id: ctx.agent_id,
                         timestamp: ctx.timestamp_secs,
+                        ttl: ctx.ttl,
+                        stream_packet_count: ctx.stream_packet_count,
                     });
                 }
                 let input = expr_input.as_ref().unwrap();
@@ -499,6 +505,8 @@ mod tests {
             machine_ip: "10.0.0.5".parse().unwrap(),
             protocol: "TCP",
             timestamp_secs: 1_700_000_000,
+            ttl: 64,
+            stream_packet_count: 1,
             now_ms: 0,
         }
     }

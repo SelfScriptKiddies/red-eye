@@ -24,6 +24,10 @@ pub struct EvalInput<'a> {
     pub agent_id: &'a str,
     /// Epoch seconds.
     pub timestamp: u64,
+    /// 1-based position of this packet within its stream.
+    pub stream_packet_count: u64,
+    /// IPv4 TTL or IPv6 hop limit.
+    pub ttl: u64,
 }
 
 #[derive(Debug)]
@@ -130,6 +134,24 @@ fn eval_node<'a>(
                 _ => return Err(EvalError::TypeMismatch),
             }
         }
+        Node::RegexMatch(hay, compiled) => {
+            let hay_val = eval_node(hay, input, steps)?;
+            let subject: &[u8] = match hay_val {
+                Value::Str(s) => s.as_bytes(),
+                Value::Bytes(b) => {
+                    // Same scan bound as contains: bytes beyond the
+                    // documented prefix are never inspected.
+                    let limit = crate::MAX_INSPECTED_PAYLOAD_BYTES;
+                    if b.len() > limit {
+                        &b[..limit]
+                    } else {
+                        b
+                    }
+                }
+                _ => return Err(EvalError::TypeMismatch),
+            };
+            Value::Bool(compiled.regex.is_match(subject))
+        }
     })
 }
 
@@ -173,6 +195,8 @@ fn field_value<'a>(id: FieldId, input: &'a EvalInput<'a>) -> Value<'a> {
         FieldId::ServiceId => Value::Uint(input.service_id),
         FieldId::AgentId => Value::Str(input.agent_id),
         FieldId::Timestamp => Value::Uint(input.timestamp),
+        FieldId::StreamPacketCount => Value::Uint(input.stream_packet_count),
+        FieldId::Ttl => Value::Uint(input.ttl),
     }
 }
 
@@ -206,5 +230,49 @@ fn compare(op: CmpOp, a: Value<'_>, b: Value<'_>) -> Result<bool, EvalError> {
             _ => return Err(mismatch()),
         }),
         _ => Err(mismatch()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(payload: &[u8]) -> EvalInput<'_> {
+        EvalInput {
+            payload,
+            src_ip: "10.10.9.7",
+            dst_ip: "10.10.2.4",
+            src_port: 40000,
+            dst_port: 80,
+            local_ip: "10.10.2.4",
+            remote_ip: "10.10.9.7",
+            local_port: 80,
+            remote_port: 40000,
+            protocol: "TCP",
+            direction: "in",
+            service_id: 7,
+            agent_id: "agent-alpha",
+            timestamp: 1_700_000_000,
+            stream_packet_count: 3,
+            ttl: 64,
+        }
+    }
+
+    #[test]
+    fn regex_match_inspects_only_the_bounded_prefix() {
+        let expr = crate::compile("regex_match(payload, \"NEEDLE\")").unwrap();
+        let limit = crate::MAX_INSPECTED_PAYLOAD_BYTES;
+
+        // The needle sits past the inspected prefix: no match.
+        let mut payload = vec![b'x'; limit + 64];
+        let beyond = payload.len() - 6;
+        payload[beyond..beyond + 6].copy_from_slice(b"NEEDLE");
+        assert!(!eval(&expr, &input(&payload)).unwrap());
+
+        // The same needle inside the prefix matches.
+        let mut payload = vec![b'x'; limit + 64];
+        let within = limit - 6;
+        payload[within..within + 6].copy_from_slice(b"NEEDLE");
+        assert!(eval(&expr, &input(&payload)).unwrap());
     }
 }
