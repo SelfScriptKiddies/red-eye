@@ -190,6 +190,7 @@ mod tests {
             mode: crate::config::Mode::ReadOnly,
             bind: "127.0.0.1:0".to_string(),
             public_url: None,
+            limits: crate::config::DEFAULT_LIMITS,
         };
         SocMcpServer {
             backend: Arc::new(crate::backend::BackendClient::new(&config).unwrap()),

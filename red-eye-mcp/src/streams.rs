@@ -309,6 +309,7 @@ mod tests {
             mode: Mode::ReadOnly,
             bind: String::new(),
             public_url: None,
+            limits: crate::config::DEFAULT_LIMITS,
         })
         .unwrap()
     }

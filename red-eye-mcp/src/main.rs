@@ -51,10 +51,19 @@ async fn main() {
 
     let app_state = Arc::new(auth::AppState {
         backend: backend.clone(),
-        rate_token: state::RateLimiter::per_token(),
-        rate_addr: state::RateLimiter::per_addr(),
-        sessions: state::SessionTracker::new(),
-        permits: Arc::new(tokio::sync::Semaphore::new(config::MAX_CONCURRENT_CALLS)),
+        rate_token: state::RateLimiter::new(
+            config.limits.rate_per_token,
+            config.limits.rate_window_secs,
+        ),
+        rate_addr: state::RateLimiter::new(
+            config.limits.rate_per_addr,
+            config.limits.rate_window_secs,
+        ),
+        sessions: state::SessionTracker::new(
+            config.limits.session_idle_secs,
+            config.limits.max_sessions,
+        ),
+        permits: Arc::new(tokio::sync::Semaphore::new(config.limits.max_concurrent)),
     });
 
     let cancellation = CancellationToken::new();

@@ -42,6 +42,15 @@ fn deny(status: StatusCode, message: &str) -> Response {
     (status, axum::Json(json!({"error": message}))).into_response()
 }
 
+fn deny_rate_limited(message: &str, retry_after_secs: u64) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [("retry-after", retry_after_secs.to_string())],
+        axum::Json(json!({"error": message})),
+    )
+        .into_response()
+}
+
 // nginx is the only loopback caller and it sets the header from the real
 // client; any other loopback caller is trusted the same way.
 fn client_ip(peer: Option<std::net::IpAddr>, real_ip: Option<&str>) -> std::net::IpAddr {
@@ -156,21 +165,15 @@ pub async fn middleware(
         .get(REAL_IP_HEADER)
         .and_then(|v| v.to_str().ok());
     let addr = client_ip(peer, real_ip).to_string();
-    if state
+    if let Some(crate::state::Verdict::Limited { retry_after_secs }) = state
         .rate_token
         .check(&token_hash(&identity.token_id.to_string()))
-        != Some(true)
     {
-        return deny(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate limit exceeded for token",
-        );
+        return deny_rate_limited("rate limit exceeded for token", retry_after_secs);
     }
-    if state.rate_addr.check(&addr) != Some(true) {
-        return deny(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate limit exceeded for address",
-        );
+    if let Some(crate::state::Verdict::Limited { retry_after_secs }) = state.rate_addr.check(&addr)
+    {
+        return deny_rate_limited("rate limit exceeded for address", retry_after_secs);
     }
 
     // Buffer the body once (DefaultBodyLimit caps size): JSON depth and
@@ -263,6 +266,22 @@ mod tests {
             message: format!("bad {}", secret),
         };
         assert_eq!(denial_reason(&body), "backend rejected the request");
+    }
+
+    #[tokio::test]
+    async fn deny_rate_limited_sets_retry_after() {
+        let resp = deny_rate_limited("rate limit exceeded for token", 7);
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Some("7")
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("rate limit exceeded for token"));
     }
 
     #[test]

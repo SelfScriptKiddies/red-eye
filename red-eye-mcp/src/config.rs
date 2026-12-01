@@ -6,18 +6,67 @@ pub const DEFAULT_BIND: &str = "0.0.0.0:8081";
 /// Bounded defaults; not operator-tunable per request.
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
 pub const MAX_JSON_DEPTH: usize = 12;
-pub const MAX_SESSIONS: usize = 64;
-pub const MAX_CONCURRENT_CALLS: usize = 8;
-pub const SESSION_IDLE_SECS: u64 = 30 * 60;
-pub const RATE_LIMIT_PER_TOKEN: u32 = 120;
-pub const RATE_LIMIT_PER_ADDR: u32 = 240;
-pub const RATE_WINDOW_SECS: u64 = 60;
 pub const DRYRUN_TTL_SECS: u64 = 300;
 pub const DRYRUN_MAX_OPS: usize = 32;
 pub const BACKEND_TIMEOUT_SECS: u64 = 5;
 
 /// Stream ids accepted per get_selected_streams call.
 pub const MAX_STREAM_IDS: usize = 25;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub rate_per_token: u32,
+    pub rate_per_addr: u32,
+    pub rate_window_secs: u64,
+    pub max_concurrent: usize,
+    pub session_idle_secs: u64,
+    pub max_sessions: usize,
+}
+
+// Sessions are released only by a client DELETE, so max_sessions covers
+// the whole idle horizon instead of the old 64-slot hard cap.
+pub const DEFAULT_LIMITS: Limits = Limits {
+    rate_per_token: 300,
+    rate_per_addr: 600,
+    rate_window_secs: 60,
+    max_concurrent: 8,
+    session_idle_secs: 28800,
+    max_sessions: 256,
+};
+
+fn parse_limit<T: std::str::FromStr + Default + PartialEq>(
+    get: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: T,
+) -> Result<T, String> {
+    let Some(raw) = get(name) else {
+        return Ok(default);
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(default);
+    }
+    match raw.parse::<T>() {
+        // Integer default is 0, so T::default() is the rejected zero value.
+        Ok(v) if v == T::default() => Err(format!("{} must be greater than zero", name)),
+        Ok(v) => Ok(v),
+        Err(_) => Err(format!("invalid {}: '{}'", name, raw)),
+    }
+}
+
+impl Limits {
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Limits, String> {
+        let d = DEFAULT_LIMITS;
+        Ok(Limits {
+            rate_per_token: parse_limit(&get, "MCP_RATE_LIMIT_TOKEN", d.rate_per_token)?,
+            rate_per_addr: parse_limit(&get, "MCP_RATE_LIMIT_ADDR", d.rate_per_addr)?,
+            rate_window_secs: parse_limit(&get, "MCP_RATE_WINDOW_SECS", d.rate_window_secs)?,
+            max_concurrent: parse_limit(&get, "MCP_MAX_CONCURRENT", d.max_concurrent)?,
+            session_idle_secs: parse_limit(&get, "MCP_SESSION_IDLE_SECS", d.session_idle_secs)?,
+            max_sessions: parse_limit(&get, "MCP_MAX_SESSIONS", d.max_sessions)?,
+        })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
@@ -34,20 +83,21 @@ pub struct Config {
     /// Public origin of the Red Eye UI; get_selected_streams accepts only
     /// links on it. Absent/invalid -> the tool fails closed per call.
     pub public_url: Option<String>,
+    pub limits: Limits,
 }
 
 impl Config {
-    pub fn from_env() -> Result<Config, String> {
-        let backend_url = std::env::var("RED_EYE_BACKEND_URL")
-            .ok()
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Config, String> {
+        let limits = Limits::from_lookup(&get)?;
+        let backend_url = get("RED_EYE_BACKEND_URL")
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_BACKEND_URL.to_string());
         // Empty token boots fail-closed: requests are rejected until an
         // operator generates the credential in Settings.
-        let service_token = std::env::var("MCP_SERVICE_TOKEN")
+        let service_token = get("MCP_SERVICE_TOKEN")
             .map(|v| v.trim().to_string())
             .unwrap_or_default();
-        let mode = match std::env::var("MCP_MODE").unwrap_or_default().trim() {
+        let mode = match get("MCP_MODE").unwrap_or_default().trim() {
             "" | "read_only" => Mode::ReadOnly,
             "full_control" => Mode::FullControl,
             other => {
@@ -57,7 +107,7 @@ impl Config {
                 ));
             }
         };
-        let allow = std::env::var("MCP_ALLOW_FULL_CONTROL")
+        let allow = get("MCP_ALLOW_FULL_CONTROL")
             .map(|v| v.trim().eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         if mode == Mode::FullControl && !allow {
@@ -67,12 +117,10 @@ impl Config {
                     .to_string(),
             );
         }
-        let bind = std::env::var("MCP_BIND")
-            .ok()
+        let bind = get("MCP_BIND")
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_BIND.to_string());
-        let public_url = std::env::var("MCP_PUBLIC_URL")
-            .ok()
+        let public_url = get("MCP_PUBLIC_URL")
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
         Ok(Config {
@@ -81,10 +129,65 @@ impl Config {
             mode,
             bind,
             public_url,
+            limits,
         })
+    }
+
+    pub fn from_env() -> Result<Config, String> {
+        Self::from_lookup(|name| std::env::var(name).ok())
     }
 }
 
 pub fn backend_timeout() -> Duration {
     Duration::from_secs(BACKEND_TIMEOUT_SECS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + use<'a> {
+        move |name: &str| {
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn limits_default_to_the_spec_values() {
+        let l = Limits::from_lookup(|_| None).unwrap();
+        assert_eq!(l, DEFAULT_LIMITS);
+        assert_eq!(l.rate_per_token, 300);
+        assert_eq!(l.rate_per_addr, 600);
+        assert_eq!(l.rate_window_secs, 60);
+        assert_eq!(l.max_concurrent, 8);
+        assert_eq!(l.session_idle_secs, 28800);
+        assert_eq!(l.max_sessions, 256);
+    }
+
+    #[test]
+    fn limits_read_environment_overrides() {
+        let get = lookup(&[
+            ("MCP_RATE_LIMIT_TOKEN", "1000"),
+            ("MCP_SESSION_IDLE_SECS", "60"),
+        ]);
+        let l = Limits::from_lookup(get).unwrap();
+        assert_eq!(l.rate_per_token, 1000);
+        assert_eq!(l.session_idle_secs, 60);
+        assert_eq!(l.rate_per_addr, DEFAULT_LIMITS.rate_per_addr);
+        assert_eq!(l.rate_window_secs, DEFAULT_LIMITS.rate_window_secs);
+        assert_eq!(l.max_concurrent, DEFAULT_LIMITS.max_concurrent);
+        assert_eq!(l.max_sessions, DEFAULT_LIMITS.max_sessions);
+    }
+
+    #[test]
+    fn limits_reject_zero_and_garbage() {
+        for value in ["0", "abc"] {
+            let vars = [("MCP_RATE_LIMIT_ADDR", value)];
+            let get = lookup(&vars);
+            let err = Limits::from_lookup(get).unwrap_err();
+            assert!(err.contains("MCP_RATE_LIMIT_ADDR"), "err: {}", err);
+        }
+    }
 }
