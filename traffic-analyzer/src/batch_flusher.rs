@@ -17,6 +17,9 @@ pub struct ProcessedPacket {
     pub direction: String,
     pub stream_id: usize,
     pub payload: Vec<u8>,
+    /// IPv4 TTL / IPv6 hop limit at capture; stored per packet when the
+    /// packets.ttl column exists.
+    pub ttl: u8,
     pub triggers: Vec<(usize, usize, usize)>, // (filter_id, start_index, end_index)
     pub http_message: Option<HttpMessageData>,
     pub grpc_message: Option<GrpcMessageData>,
@@ -648,6 +651,7 @@ mod tests {
             direction: "inbound".to_string(),
             stream_id: 1,
             payload: vec![],
+            ttl: 64,
             triggers,
             http_message: None,
             grpc_message: None,

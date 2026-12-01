@@ -9,6 +9,10 @@ pub(crate) struct Packet {
     pub direction: String,
     pub stream_id: i64,
     pub packet_data: Vec<u8>, // BYTEA PostgreSQL
+    /// Absent on rows written before the packets.ttl migration and on
+    /// saved_packet copies (NULL there).
+    #[sqlx(default)]
+    pub ttl: Option<i16>,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -19,6 +23,7 @@ pub(crate) struct PacketResponse {
     pub direction: String,
     pub stream_id: i64,
     pub packet_data: String, // base64 string
+    pub ttl: Option<i16>,
 }
 
 impl Packet {
@@ -32,6 +37,7 @@ impl Packet {
             direction: self.direction.clone(),
             stream_id: self.stream_id,
             packet_data: packet_data_base64,
+            ttl: self.ttl,
         }
     }
 }

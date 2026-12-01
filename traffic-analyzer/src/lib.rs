@@ -428,7 +428,8 @@ pub async fn run() {
 
     // Initialize the DB pool before anything else: the startup warm-ups below
     // read from it and must complete before any NATS consumption begins.
-    let db = db::DB::init(&config).await.unwrap();
+    let mut db = db::DB::init(&config).await.unwrap();
+    db.detect_ttl_column().await.unwrap();
 
     // Load proto schemas on startup
     load_proto_schemas(&db, &cache).await;

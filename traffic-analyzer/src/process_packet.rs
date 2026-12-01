@@ -643,6 +643,7 @@ impl PacketProcessor {
             direction: direction_str,
             stream_id,
             payload: packet.payload,
+            ttl: packet.ttl,
             triggers: trigger_tuples,
             http_message,
             grpc_message: None, // gRPC is nested inside http_message

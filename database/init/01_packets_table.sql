@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS packets (
     direction VARCHAR(4) NOT NULL,
     stream_id BIGINT NOT NULL,
     packet_data BYTEA NOT NULL,
+    ttl SMALLINT,
     PRIMARY KEY (id, timestamp)
 ) PARTITION BY RANGE (timestamp);
 
