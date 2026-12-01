@@ -150,28 +150,8 @@ impl BackendClient {
     }
 
     pub async fn search_streams(&self, args: &Value) -> Result<Value, BackendError> {
-        let mut q = Vec::new();
-        for (arg, key) in [
-            ("service_id", "service_id"),
-            ("agent_id", "agent_id"),
-            ("tag_id", "tag_id"),
-            ("ip", "ip"),
-            ("protocol", "protocol"),
-            ("from_secs", "from_secs"),
-            ("to_secs", "to_secs"),
-            ("cursor_time", "cursor_time"),
-            ("cursor_id", "cursor_id"),
-        ] {
-            if let Some(v) = args.get(arg).filter(|v| !v.is_null()) {
-                q.push(format!("{}={}", key, urlencode(&v.to_string())));
-            }
-        }
-        if args.get("favorite").and_then(|v| v.as_bool()) == Some(true) {
-            q.push("favorite=true".to_string());
-        }
-        let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20);
-        q.push(format!("limit={}", limit.clamp(1, 100)));
-        self.get(&format!("/api/mcp/streams?{}", q.join("&"))).await
+        self.get(&format!("/api/mcp/streams?{}", streams_query(args)))
+            .await
     }
 
     pub async fn stream_summary(&self, stream_id: i64) -> Result<Value, BackendError> {
@@ -330,6 +310,35 @@ impl BackendClient {
     }
 }
 
+/// Query string for /api/mcp/streams: strings urlencode the raw value,
+/// numbers and booleans go through to_string (JSON quoting matches nothing).
+pub fn streams_query(args: &Value) -> String {
+    let mut q = Vec::new();
+    for (arg, key) in [
+        ("service_id", "service_id"),
+        ("agent_id", "agent_id"),
+        ("tag_id", "tag_id"),
+        ("ip", "ip"),
+        ("protocol", "protocol"),
+        ("favorite", "favorite"),
+        ("from_secs", "from_secs"),
+        ("to_secs", "to_secs"),
+        ("cursor_time", "cursor_time"),
+        ("cursor_id", "cursor_id"),
+    ] {
+        if let Some(v) = args.get(arg).filter(|v| !v.is_null()) {
+            let rendered = match v.as_str() {
+                Some(s) => urlencode(s),
+                None => v.to_string(),
+            };
+            q.push(format!("{}={}", key, rendered));
+        }
+    }
+    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20);
+    q.push(format!("limit={}", limit.clamp(1, 100)));
+    q.join("&")
+}
+
 async fn handle_status(resp: reqwest::Response) -> Result<reqwest::Response, BackendError> {
     let status = resp.status().as_u16();
     match status {
@@ -378,5 +387,15 @@ mod tests {
         assert_eq!(urlencode("10.0.0.1"), "10.0.0.1");
         assert_eq!(urlencode("a b/c"), "a%20b%2Fc");
         assert_eq!(urlencode("x&y=z"), "x%26y%3Dz");
+    }
+
+    #[test]
+    fn streams_query_serializes_strings_unquoted() {
+        let args =
+            json!({"agent_id": "vulnbox1", "protocol": "TCP", "favorite": true, "limit": 500});
+        assert_eq!(
+            streams_query(&args),
+            "agent_id=vulnbox1&protocol=TCP&favorite=true&limit=100"
+        );
     }
 }
