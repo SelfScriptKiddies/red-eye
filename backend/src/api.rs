@@ -29,7 +29,7 @@ use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
 /// True when the sqlx error is DB pool exhaustion (timed out acquiring a
-/// connection) — an overload condition, not a bug.
+/// connection) - an overload condition, not a bug.
 pub(crate) fn is_pool_timeout(error: &sqlx::Error) -> bool {
     matches!(error, sqlx::Error::PoolTimedOut)
 }
@@ -44,7 +44,7 @@ pub(crate) fn pool_timeout_response() -> HttpResponse {
 }
 
 /// Map a sqlx error to an HTTP response at the handler boundary:
-/// pool exhaustion → 503 with `Retry-After: 1`; anything else → 500 with the
+/// pool exhaustion -> 503 with `Retry-After: 1`; anything else -> 500 with the
 /// `{"error": ...}` JSON body shape the 404 arms already use.
 pub(crate) fn sqlx_error_response(error: &sqlx::Error) -> HttpResponse {
     if is_pool_timeout(error) {
@@ -57,10 +57,10 @@ pub(crate) fn sqlx_error_response(error: &sqlx::Error) -> HttpResponse {
 }
 
 pub fn api_config(cfg: &mut web::ServiceConfig) {
-    // Prometheus metrics — outside /api scope, no auth
+    // Prometheus metrics - outside /api scope, no auth
     metrics::register_metrics();
     cfg.configure(metrics::config)
-        // Agent binary download — outside /api scope, PUBLIC by design
+        // Agent binary download - outside /api scope, PUBLIC by design
         // (operators wget it before they have credentials; see api/download.rs)
         .configure(download::public_config)
         .service(
@@ -81,6 +81,7 @@ pub fn api_config(cfg: &mut web::ServiceConfig) {
                 .configure(soc::config)
                 .configure(mcp::tokens::config)
                 .configure(mcp::resources::config)
+                .configure(mcp::search::config)
                 .configure(mcp::control::config)
                 .configure(protect::config)
                 .configure(blocks::config)
