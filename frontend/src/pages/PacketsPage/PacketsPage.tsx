@@ -14,6 +14,7 @@ import { apiFetch, copyText, setStreamFavorite, FavoriteCapacityError } from '..
 import { formatBytes } from '../../lib/favoriteRetention';
 import { shq, pyStr } from '../../lib/exportEscaping';
 import { parsePacketsUrl, resolveRoute, writePacketsUrl, buildShareLink, PacketsParams } from '../../lib/streamsLink';
+import { TextSearchBox } from './TextSearchBox';
 import { useStreams } from '../../lib/useStreams';
 import { usePackets } from '../../lib/usePackets';
 import { useRealtimeUpdates } from '../../lib/useRealtimeUpdates';
@@ -140,6 +141,11 @@ export function PacketsPage() {
     // Packet anchor + resolution notice from the /packets?... link.
     const [highlightPacketId, setHighlightPacketId] = useState<number | null>(null);
     const [routeNotice, setRouteNotice] = useState('');
+    // Text search: the pattern restored from the URL (q) and the pattern
+    // the user last ran (kept in the URL mirror across other rewrites).
+    const [routeQuery, setRouteQuery] = useState<string | null>(null);
+    const [activeSearchQ, setActiveSearchQ] = useState<string | null>(null);
+    const [searchResetToken, setSearchResetToken] = useState(0);
     const [headerFilters, setHeaderFilters] = useState<{name: string, value: string, exclude?: boolean}[]>([]);
     // Drill-down scope from the URL (User-Agent drawer): every header
     // search runs against one service (and optionally one agent) with
@@ -236,6 +242,7 @@ export function PacketsPage() {
         writePacketsUrl({
             service,
             tag,
+            q: activeSearchQ ?? undefined,
             streams: selectedStreamIds.length > 0 ? selectedStreamIds : undefined,
             from: startTime ?? undefined,
             to: endTime ?? undefined,
@@ -425,6 +432,7 @@ export function PacketsPage() {
         }
         if (route.packetId != null) setHighlightPacketId(route.packetId);
         setRouteNotice(route.notice);
+        if (route.q) setRouteQuery(route.q);
         const ids = route.streamIds;
         if (ids.length === 1) {
             setTimeout(() => handleStreamClick(ids[0]), 500);
@@ -432,6 +440,21 @@ export function PacketsPage() {
             setTimeout(() => loadMultipleStreams(ids), 500);
         }
     }, [isRedEyeActive, servicesArray, tagsArray, runHeaderSearch, handleStreamClick, loadMultipleStreams]);
+
+    // Search narrows to the service filter only when one is active;
+    // usedServices holds id strings (ServiceCard emits data-service=id).
+    const searchServiceId = useMemo(() => {
+        if (usedServices.length !== 1) return null;
+        const id = Number(usedServices[0]);
+        return Number.isInteger(id) && id > 0 ? id : null;
+    }, [usedServices]);
+
+    // A run rewrites the URL (history.replace) with q so the search is
+    // shareable; clearing the results leaves the last q in place.
+    const handleSearchChange = (q: string | null) => {
+        setActiveSearchQ(q);
+        if (q !== null) writeRouteUrl({ q });
+    };
 
     const removeHeaderFilter = (index: number) => {
         const updated = headerFilters.filter((_, i) => i !== index);
@@ -655,6 +678,7 @@ export function PacketsPage() {
             window.location.origin,
             selectedStreamIds,
             startTime != null && endTime != null ? { from: startTime, to: endTime } : undefined,
+            activeSearchQ ?? undefined,
         );
         copyText(url);
         setShareNote(note);
@@ -897,6 +921,10 @@ export function PacketsPage() {
                         setHeaderFilters([]); setHeaderSearchResults(null); setHeaderExcludeIds(new Set());
                         setScopedFilter(null);
                         setRouteNotice('');
+                        setRouteQuery(null); setActiveSearchQ(null);
+                        // The token remounts the search box: draft, results
+                        // and the armed window all go with it.
+                        setSearchResetToken(t => t + 1);
                         // clearTimeSelection writes the URL from the pre-reset
                         // selections, so the reset itself rewrites it clean.
                         writePacketsUrl({});
@@ -953,6 +981,16 @@ export function PacketsPage() {
                         )}
                     </button>
                 </div>
+                {/* Text search: armed by the button or Enter only; a run
+                    lands in the URL as q through history.replace. */}
+                <TextSearchBox
+                    key={searchResetToken}
+                    serviceId={searchServiceId}
+                    startSec={startTime}
+                    endSec={endTime}
+                    initialQuery={routeQuery ?? undefined}
+                    onSearchChange={handleSearchChange}
+                />
                 {/* Filter indicator — above scroll area */}
                 {(usedTags.length > 0 || usedServices.length > 0 || headerFilters.length > 0 || startTime != null || showFavoritesOnly) && (
                     <div className="filter-indicator">

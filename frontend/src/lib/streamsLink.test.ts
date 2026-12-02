@@ -8,6 +8,11 @@ import {
     resolveRoute,
     MAX_AGENT_LINK_IDS,
 } from './streamsLink';
+import {
+    initialTextSearchUi,
+    resolveSearchWindow,
+    textSearchUiReducer,
+} from './textSearch';
 
 describe('parseStreamsParam', () => {
     it('parses comma separated ids', () => {
@@ -143,5 +148,41 @@ describe('buildShareLink range', () => {
         const { url, note } = buildShareLink('https://x', [1, 2], { from: 5, to: 9 });
         expect(url).toBe('https://x/packets?streams=1,2&from=5&to=9');
         expect(note).toBe('');
+    });
+});
+
+describe('urlCarriesQAndIsRestoredOnLoad', () => {
+    const NOW = 1_700_000_000_000;
+
+    it('emits q right after tag in the canonical order', () => {
+        const url = buildPacketsUrl('', {
+            service: 'web', streams: [1], tag: 'flag', q: 'abc', from: 1, to: 2,
+        });
+        expect(url).toBe('/packets?service=web&streams=1&tag=flag&q=abc&from=1&to=2');
+    });
+
+    it('buildShareLink carries the active pattern', () => {
+        const { url } = buildShareLink('https://x', [3], undefined, 'abc');
+        expect(url).toBe('https://x/packets?streams=3&q=abc');
+    });
+
+    it('parses a valid q and ignores other lengths and non-ascii', () => {
+        expect(parsePacketsUrl('?q=abc').q).toBe('abc');
+        expect(parsePacketsUrl('?q=ab').q).toBeUndefined();
+        expect(parsePacketsUrl(`?q=${'a'.repeat(129)}`).q).toBeUndefined();
+        expect(parsePacketsUrl(`?q=${encodeURIComponent('флаг')}`).q).toBeUndefined();
+    });
+
+    it('a restored q arms the same search a user submit would', () => {
+        const route = resolveRoute(parsePacketsUrl('?streams=5&packet=3&q=needle'), [], []);
+        expect(route.q).toBe('needle');
+        const w = resolveSearchWindow(null, null, NOW);
+        const armed = textSearchUiReducer(
+            textSearchUiReducer(initialTextSearchUi, { type: 'change', value: route.q! }),
+            { type: 'submit', window: w },
+        );
+        expect(armed.executed).toBe('needle');
+        expect(armed.window).toEqual(w);
+        expect(armed.error).toBe('');
     });
 });
