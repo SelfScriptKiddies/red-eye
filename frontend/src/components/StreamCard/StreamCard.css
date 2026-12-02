@@ -72,6 +72,33 @@
     transform: scale(1.15);
 }
 
+/* Copy-link button: hidden until hover like the ban button */
+.stream-link-btn {
+    background: transparent !important;
+    border: none !important;
+    outline: none !important;
+    box-shadow: none !important;
+    color: var(--re-text-secondary);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    padding: 0 !important;
+    margin-right: 8px;
+    opacity: 0;
+    transition: opacity 0.15s, color 0.15s;
+    line-height: 1;
+    flex-shrink: 0;
+}
+
+.stream-card:hover .stream-link-btn {
+    opacity: 0.5;
+}
+
+.stream-link-btn:hover {
+    opacity: 1 !important;
+    color: var(--re-accent);
+}
+
 /* Right column: IP, time, protocol + count */
 .info-block {
     color: var(--re-text-secondary);
@@ -197,6 +224,35 @@
     -moz-user-select: none;
     -ms-user-select: none;
     user-select: none;
+}
+
+/* Tag stats: the link jumps to the first matching packet. */
+.stream-tag-link {
+    text-decoration: none;
+}
+
+/* Direction badge for flag-action tags. */
+.tag-direction-in,
+.tag-direction-out,
+.tag-direction-both {
+    font-size: 0.72rem;
+    font-weight: 700;
+    border-radius: 3px;
+    padding: 0 4px;
+    margin-left: 3px;
+    border: 1px solid currentColor;
+}
+
+.tag-direction-in {
+    color: var(--re-success, #87d37c);
+}
+
+.tag-direction-out {
+    color: var(--re-danger, #e0606a);
+}
+
+.tag-direction-both {
+    color: var(--re-warning, #e5c07b);
 }
 
 /* Starred-stream retention: size estimate, segment number, continuation

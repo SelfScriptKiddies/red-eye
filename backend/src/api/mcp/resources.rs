@@ -5,6 +5,7 @@ use sqlx::PgPool;
 
 use crate::api::soc::bearer;
 use crate::api::soc::settings::MCP_SERVICE_TOKEN;
+use crate::api::stream::stream_dto::{stream_direction, tag_direction};
 
 // Bounded read-only resource endpoints for red-eye-mcp. The MCP service
 // holds no database credentials: every tool it exposes translates into
@@ -25,16 +26,19 @@ async fn list_services(pool: web::Data<PgPool>, req: HttpRequest) -> impl Respon
     if let Err(r) = guard(pool.get_ref(), &req).await {
         return r;
     }
-    match sqlx::query_as::<_, (i64, String, i32, String, bool)>(
-        "SELECT id, name, port, protocol, is_global FROM service ORDER BY id ASC LIMIT 200",
+    // A name holds one id per port row, so the caller can pass any of
+    // them as search_streams service_id.
+    match sqlx::query_as::<_, (String, Vec<i64>, Vec<i32>, Vec<String>)>(
+        "SELECT name, array_agg(id ORDER BY id), array_agg(port ORDER BY id), \
+         array_agg(protocol ORDER BY id) FROM service GROUP BY name ORDER BY name LIMIT 200",
     )
     .fetch_all(pool.get_ref())
     .await
     {
         Ok(rows) => HttpResponse::Ok().json(
             rows.into_iter()
-                .map(|(id, name, port, protocol, is_global)| {
-                    json!({"id": id, "name": name, "port": port, "protocol": protocol, "is_global": is_global})
+                .map(|(name, ids, ports, protocols)| {
+                    json!({"name": name, "ids": ids, "ports": ports, "protocols": protocols})
                 })
                 .collect::<Vec<_>>(),
         ),
@@ -69,6 +73,7 @@ async fn list_agents(
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct StreamsQuery {
     service_id: Option<i64>,
+    service_name: Option<String>,
     agent_id: Option<String>,
     tag_id: Option<i64>,
     favorite: Option<bool>,
@@ -112,30 +117,33 @@ async fn list_streams(
     );
     let mut n = 3;
     for (cond, present) in [
-        (" AND s.service_id = ${n}", q.service_id.is_some()),
-        (" AND s.agent_id = ${n}", q.agent_id.is_some()),
-        (" AND s.favorite = ${n}", q.favorite.is_some()),
+        (" AND s.service_id = {n}::bigint", q.service_id.is_some()),
+        (" AND sv.name = {n}::text", q.service_name.is_some()),
+        (" AND s.agent_id = {n}::text", q.agent_id.is_some()),
+        (" AND s.favorite = {n}::boolean", q.favorite.is_some()),
         (
-            " AND (s.src_ip::text LIKE ${n} || '%' OR s.dst_ip::text LIKE ${n} || '%')",
+            " AND (s.src_ip::text LIKE {n}::text || '%' OR s.dst_ip::text LIKE {n}::text || '%')",
             q.ip.is_some(),
         ),
-        (" AND s.protocol = ${n}", q.protocol.is_some()),
+        (" AND s.protocol = {n}::text", q.protocol.is_some()),
         (
-            " AND COALESCE(s.last_packet_time, 0) >= ${n}",
+            " AND COALESCE(s.last_packet_time, 0) >= {n}::bigint",
             q.from_secs.is_some(),
         ),
         (
-            " AND COALESCE(s.last_packet_time, 0) <= ${n}",
+            " AND COALESCE(s.last_packet_time, 0) <= {n}::bigint",
             q.to_secs.is_some(),
         ),
         (
             " AND EXISTS (SELECT 1 FROM stream_tag st JOIN tag_name tn ON tn.name = st.tag_name \
-             WHERE st.stream_id = s.id AND tn.id = ${n})",
+             WHERE st.stream_id = s.id AND tn.id = {n}::bigint)",
             q.tag_id.is_some(),
         ),
     ] {
         if present {
-            sql.push_str(&cond.replace("${n}", &n.to_string()));
+            // "{n}" stays number-only: a "${n}" pattern would swallow the
+            // parameter's $ into the match and put a literal in the SQL.
+            sql.push_str(&cond.replace("{n}", &format!("${}", n)));
             n += 1;
         }
     }
@@ -170,6 +178,9 @@ async fn list_streams(
     if let Some(v) = q.service_id {
         query = query.bind(v);
     }
+    if let Some(v) = &q.service_name {
+        query = query.bind(v.clone());
+    }
     if let Some(v) = &q.agent_id {
         query = query.bind(v.clone());
     }
@@ -199,48 +210,92 @@ async fn list_streams(
         query = query.bind(v);
     }
     match query.bind(limit).fetch_all(pool.get_ref()).await {
-        Ok(rows) => HttpResponse::Ok().json(rows.iter().map(stream_json).collect::<Vec<_>>()),
+        Ok(rows) => HttpResponse::Ok().json(
+            rows.iter()
+                .map(|r| {
+                    json!({
+                        "id": r.0, "src_ip": r.1, "src_port": r.2, "dst_ip": r.3, "dst_port": r.4,
+                        "protocol": r.5, "active": r.6, "favorite": r.7, "packet_count": r.8,
+                        "l7_protocol": r.9, "agent_id": r.10, "service_id": r.11,
+                        "service_name": r.12, "first_packet_time": r.13,
+                        "last_packet_time": r.14, "last_packet_id": r.15,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        ),
         Err(e) => crate::api::sqlx_error_response(&e),
     }
 }
 
 const STREAM_PROJECTION: &str = r#"
-    SELECT s.id, s.src_ip::text, s.src_port, s.dst_ip::text, s.dst_port, s.protocol,
-           s.active, s.favorite, s.packet_count::bigint AS packet_count,
+    SELECT s.id, s.src_ip::text AS src_ip, s.src_port, s.dst_ip::text AS dst_ip, s.dst_port,
+           s.protocol, s.active, s.favorite, s.packet_count::bigint AS packet_count,
            s.l7_protocol, s.agent_id, s.service_id, sv.name AS service_name,
            COALESCE(s.first_packet_time, 0) AS first_time,
            COALESCE(s.last_packet_time, 0) AS last_time,
-           COALESCE(s.last_packet_id, 0) AS last_packet_id
+           COALESCE(s.last_packet_id, 0) AS last_packet_id,
+           COALESCE(fs.flag_in, 0) AS flag_in, COALESCE(fs.flag_out, 0) AS flag_out
     FROM stream s JOIN service sv ON sv.id = s.service_id
+    LEFT JOIN LATERAL (
+        SELECT COALESCE(SUM(stg.in_count) FILTER (WHERE tn.action = 'flag'), 0)::bigint AS flag_in,
+               COALESCE(SUM(stg.out_count) FILTER (WHERE tn.action = 'flag'), 0)::bigint AS flag_out
+        FROM stream_tag stg
+        LEFT JOIN tag_name tn ON tn.name = stg.tag_name
+        WHERE stg.stream_id = s.id
+    ) fs ON true
     WHERE s.id = $1
 "#;
 
-type StreamRow = (
-    i64,
-    String,
-    i32,
-    String,
-    i32,
-    String,
-    bool,
-    bool,
-    i64,
-    String,
-    Option<String>,
-    i64,
-    String,
-    i64,
-    i64,
-    i64,
-);
+// A struct, not a tuple: sqlx implements FromRow for tuples up to 16
+// fields and the projection now carries 18.
+#[derive(sqlx::FromRow)]
+struct StreamRow {
+    id: i64,
+    src_ip: String,
+    src_port: i32,
+    dst_ip: String,
+    dst_port: i32,
+    protocol: String,
+    active: bool,
+    favorite: bool,
+    packet_count: i64,
+    l7_protocol: String,
+    agent_id: Option<String>,
+    service_id: i64,
+    service_name: String,
+    first_time: i64,
+    last_time: i64,
+    last_packet_id: i64,
+    flag_in: i64,
+    flag_out: i64,
+}
 
 fn stream_json(r: &StreamRow) -> serde_json::Value {
     json!({
-        "id": r.0, "src_ip": r.1, "src_port": r.2, "dst_ip": r.3, "dst_port": r.4,
-        "protocol": r.5, "active": r.6, "favorite": r.7, "packet_count": r.8,
-        "l7_protocol": r.9, "agent_id": r.10, "service_id": r.11,
-        "service_name": r.12, "first_packet_time": r.13, "last_packet_time": r.14,
-        "last_packet_id": r.15,
+        "id": r.id, "src_ip": r.src_ip, "src_port": r.src_port, "dst_ip": r.dst_ip,
+        "dst_port": r.dst_port, "protocol": r.protocol, "active": r.active,
+        "favorite": r.favorite, "packet_count": r.packet_count,
+        "l7_protocol": r.l7_protocol, "agent_id": r.agent_id, "service_id": r.service_id,
+        "service_name": r.service_name, "first_packet_time": r.first_time,
+        "last_packet_time": r.last_time, "last_packet_id": r.last_packet_id,
+        "direction": stream_direction(r.flag_in, r.flag_out),
+    })
+}
+
+fn tag_count_json(
+    (id, name, count, in_count, out_count, first_packet_id): (
+        i64,
+        String,
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+    ),
+) -> serde_json::Value {
+    json!({
+        "id": id, "name": name, "count": count,
+        "direction": tag_direction(in_count, out_count),
+        "first_packet_id": first_packet_id,
     })
 }
 
@@ -266,19 +321,21 @@ async fn stream_summary(
         return HttpResponse::NotFound().json(json!({"error": "stream not found"}));
     };
 
-    let tags: Vec<serde_json::Value> = sqlx::query_as::<_, (i64, String)>(
-        r#"
-        SELECT tn.id, tn.name FROM stream_tag st JOIN tag_name tn ON tn.name = st.tag_name
+    let tags: Vec<serde_json::Value> =
+        sqlx::query_as::<_, (i64, String, i64, i64, i64, Option<i64>)>(
+            r#"
+        SELECT tn.id, tn.name, st.count, st.in_count, st.out_count, st.first_packet_id
+        FROM stream_tag st JOIN tag_name tn ON tn.name = st.tag_name
         WHERE st.stream_id = $1 ORDER BY tn.name LIMIT 50
         "#,
-    )
-    .bind(stream_id)
-    .fetch_all(pool.get_ref())
-    .await
-    .unwrap_or_default()
-    .into_iter()
-    .map(|(id, name)| json!({"id": id, "name": name}))
-    .collect();
+        )
+        .bind(stream_id)
+        .fetch_all(pool.get_ref())
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(tag_count_json)
+        .collect();
 
     let jev: Option<(String, f64, bool, i64, i64)> = sqlx::query_as(
         r#"
@@ -331,6 +388,15 @@ async fn segment_index(pool: &PgPool, stream_id: i64) -> i32 {
         .unwrap_or(1)
 }
 
+/// Unknown stream ids must 404 before any data query runs.
+async fn stream_exists(pool: &PgPool, stream_id: i64) -> bool {
+    sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM stream WHERE id = $1)")
+        .bind(stream_id)
+        .fetch_one(pool)
+        .await
+        .unwrap_or(false)
+}
+
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct MessagesQuery {
     limit: Option<i64>,
@@ -351,6 +417,9 @@ async fn stream_messages(
         return r;
     }
     let stream_id = path.into_inner();
+    if !stream_exists(pool.get_ref(), stream_id).await {
+        return HttpResponse::NotFound().json(json!({"error": "stream not found"}));
+    }
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let max_entry = q
         .max_entry_bytes
@@ -563,9 +632,13 @@ async fn stream_tags(
         return r;
     }
     let stream_id = path.into_inner();
-    match sqlx::query_as::<_, (i64, String)>(
+    if !stream_exists(pool.get_ref(), stream_id).await {
+        return HttpResponse::NotFound().json(json!({"error": "stream not found"}));
+    }
+    match sqlx::query_as::<_, (i64, String, i64, i64, i64, Option<i64>)>(
         r#"
-        SELECT tn.id, tn.name FROM stream_tag st JOIN tag_name tn ON tn.name = st.tag_name
+        SELECT tn.id, tn.name, st.count, st.in_count, st.out_count, st.first_packet_id
+        FROM stream_tag st JOIN tag_name tn ON tn.name = st.tag_name
         WHERE st.stream_id = $1 ORDER BY tn.name LIMIT 50
         "#,
     )
@@ -573,11 +646,9 @@ async fn stream_tags(
     .fetch_all(pool.get_ref())
     .await
     {
-        Ok(rows) => HttpResponse::Ok().json(
-            rows.into_iter()
-                .map(|(id, name)| json!({"id": id, "name": name}))
-                .collect::<Vec<_>>(),
-        ),
+        Ok(rows) => {
+            HttpResponse::Ok().json(rows.into_iter().map(tag_count_json).collect::<Vec<_>>())
+        }
         Err(e) => crate::api::sqlx_error_response(&e),
     }
 }
@@ -594,6 +665,10 @@ async fn stream_jev_verdicts(
     if let Err(r) = guard(pool.get_ref(), &req).await {
         return r;
     }
+    let stream_id = path.into_inner();
+    if !stream_exists(pool.get_ref(), stream_id).await {
+        return HttpResponse::NotFound().json(json!({"error": "stream not found"}));
+    }
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     match sqlx::query_as::<_, (i64, i64, i64, String, f64, f64, bool, serde_json::Value)>(
         r#"
@@ -603,7 +678,7 @@ async fn stream_jev_verdicts(
         ORDER BY last_packet_id DESC, id DESC LIMIT $2
         "#,
     )
-    .bind(path.into_inner())
+    .bind(stream_id)
     .bind(limit)
     .fetch_all(pool.get_ref())
     .await
@@ -655,33 +730,46 @@ async fn related_streams(
         return HttpResponse::NotFound().json(json!({"error": "stream not found"}));
     };
     // The "remote" side is the initiating endpoint (src).
+    // b.src_ip is text (the CTE projects src_ip::text); inet = text has
+    // no operator and 500s every call.
     let sql = format!(
         r#"
         WITH base AS ({})
-        SELECT s.id, s.src_ip::text, s.src_port, s.dst_ip::text, s.dst_port, s.protocol,
-               s.active, s.favorite, s.packet_count::bigint AS packet_count,
+        SELECT s.id, s.src_ip::text AS src_ip, s.src_port, s.dst_ip::text AS dst_ip, s.dst_port,
+               s.protocol, s.active, s.favorite, s.packet_count::bigint AS packet_count,
                s.l7_protocol, s.agent_id, s.service_id, sv.name AS service_name,
-               COALESCE(s.first_packet_time, 0), COALESCE(s.last_packet_time, 0),
-               COALESCE(s.last_packet_id, 0)
-        FROM stream s JOIN service sv ON sv.id = s.service_id, base b
+               COALESCE(s.first_packet_time, 0) AS first_time,
+               COALESCE(s.last_packet_time, 0) AS last_time,
+               COALESCE(s.last_packet_id, 0) AS last_packet_id,
+               COALESCE(fs.flag_in, 0) AS flag_in, COALESCE(fs.flag_out, 0) AS flag_out
+        FROM stream s
+        JOIN service sv ON sv.id = s.service_id
+        JOIN base b ON true
+        LEFT JOIN LATERAL (
+            SELECT COALESCE(SUM(stg.in_count) FILTER (WHERE tn.action = 'flag'), 0)::bigint AS flag_in,
+                   COALESCE(SUM(stg.out_count) FILTER (WHERE tn.action = 'flag'), 0)::bigint AS flag_out
+            FROM stream_tag stg
+            LEFT JOIN tag_name tn ON tn.name = stg.tag_name
+            WHERE stg.stream_id = s.id
+        ) fs ON true
         WHERE s.id <> b.id
-          AND s.src_ip = b.src_ip AND s.service_id = b.service_id
+          AND s.src_ip::text = b.src_ip AND s.service_id = b.service_id
           AND COALESCE(s.agent_id, '') = COALESCE(b.agent_id, '')
-          AND ABS(COALESCE(s.last_packet_time, 0) - COALESCE(b.last_packet_time, 0)) <= $2
-        ORDER BY ABS(COALESCE(s.last_packet_time, 0) - COALESCE(b.last_packet_time, 0)) ASC, s.id ASC
+          AND ABS(COALESCE(s.last_packet_time, 0) - COALESCE(b.last_time, 0)) <= $2
+        ORDER BY ABS(COALESCE(s.last_packet_time, 0) - COALESCE(b.last_time, 0)) ASC, s.id ASC
         LIMIT $3
         "#,
         STREAM_PROJECTION
     );
     match sqlx::query_as::<_, StreamRow>(&sql)
-        .bind(base.0)
+        .bind(base.id)
         .bind(window)
         .bind(limit)
         .fetch_all(pool.get_ref())
         .await
     {
         Ok(rows) => HttpResponse::Ok().json(json!({
-            "base_stream_id": base.0,
+            "base_stream_id": base.id,
             "window_secs": window,
             "streams": rows.iter().map(stream_json).collect::<Vec<_>>(),
         })),
@@ -749,6 +837,7 @@ async fn guard(pool: &PgPool, req: &HttpRequest) -> Result<(), HttpResponse> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use actix_web::HttpMessage;
 
     #[test]
     fn text_preview_replaces_control_bytes() {
@@ -762,5 +851,457 @@ mod tests {
         let s = hex_preview(&vec![0xab_u8; 2000]);
         assert!(s.ends_with("..."));
         assert!(s.len() < 2100);
+    }
+
+    #[actix_web::test]
+    #[ignore = "needs a scratch Postgres initialized from database/init (MCP_TEST_DATABASE_URL)"]
+    async fn mcp_resources_filters_and_unknown_ids() {
+        let url = std::env::var("MCP_TEST_DATABASE_URL").expect("MCP_TEST_DATABASE_URL is not set");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&url)
+            .await
+            .expect("connect to the scratch database");
+
+        sqlx::query(
+            "INSERT INTO app_settings (key, value) VALUES ('mcp_service_token', $1)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(crate::api::soc::bearer::token_hash(
+            "live-test-service-token",
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // A re-run against the same scratch database starts with the
+        // previous run's rows still present; remove them first.
+        sqlx::query("DELETE FROM stream WHERE agent_id = 'vulnbox1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM service WHERE name = 'live-svc'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        sqlx::query("INSERT INTO service (name, port, protocol) VALUES ('live-svc', 8080, 'TCP')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let service_id: i64 =
+            sqlx::query_scalar("SELECT id FROM service WHERE name = 'live-svc' LIMIT 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO stream (src_ip, src_port, dst_ip, dst_port, protocol, active, service_id, agent_id)
+            VALUES ('10.10.0.5', 40000, '10.10.0.9', 8080, 'TCP', FALSE, $1, 'vulnbox1')
+            "#,
+        )
+        .bind(service_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let stream_id: i64 = sqlx::query_scalar(
+            "SELECT id FROM stream WHERE agent_id = 'vulnbox1' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let app = actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(web::Data::new(pool.clone()))
+                .service(web::scope("/api").configure(config)),
+        )
+        .await;
+        let get = |uri: &str| {
+            actix_web::test::TestRequest::get()
+                .uri(uri)
+                .insert_header(("Authorization", "Bearer live-test-service-token"))
+                .to_request()
+        };
+
+        let resp =
+            actix_web::test::call_service(&app, get("/api/mcp/streams?agent_id=vulnbox1&limit=20"))
+                .await;
+        let status = resp.status();
+        let body: serde_json::Value = actix_web::test::read_body_json(resp).await;
+        assert_eq!(status, 200, "agent_id filter: {}", body["error"]);
+        let rows = body.as_array().expect("streams is an array");
+        assert_eq!(rows.len(), 1, "agent_id=vulnbox1 matches exactly one row");
+        assert_eq!(rows[0]["service_name"], "live-svc");
+
+        let resp = actix_web::test::call_service(&app, get("/api/mcp/streams?protocol=TCP")).await;
+        let status = resp.status();
+        let body: serde_json::Value = actix_web::test::read_body_json(resp).await;
+        assert_eq!(status, 200, "protocol filter: {}", body["error"]);
+
+        let resp = actix_web::test::call_service(&app, get("/api/mcp/streams?favorite=true")).await;
+        let status = resp.status();
+        let body: serde_json::Value = actix_web::test::read_body_json(resp).await;
+        assert_eq!(status, 200, "favorite filter: {}", body["error"]);
+        assert_eq!(
+            body.as_array().expect("streams is an array").len(),
+            0,
+            "no favorite rows exist"
+        );
+
+        let resp = actix_web::test::call_service(
+            &app,
+            get(&format!("/api/mcp/related-streams?stream_id={}", stream_id)),
+        )
+        .await;
+        let status = resp.status();
+        let body: serde_json::Value = actix_web::test::read_body_json(resp).await;
+        assert_eq!(status, 200, "related-streams: {}", body["error"]);
+        assert_eq!(body["streams"], json!([]), "no related streams exist");
+
+        for path in [
+            "/api/mcp/stream/999999999/messages",
+            "/api/mcp/stream/999999999/tags",
+            "/api/mcp/stream/999999999/jev-verdicts",
+        ] {
+            let resp = actix_web::test::call_service(&app, get(path)).await;
+            assert_eq!(
+                resp.status(),
+                404,
+                "{} must 404 for an unknown stream",
+                path
+            );
+        }
+    }
+
+    #[actix_web::test]
+    #[ignore = "needs a scratch Postgres initialized from database/init (MCP_TEST_DATABASE_URL)"]
+    async fn mcp_services_group_ids_by_name() {
+        let url = std::env::var("MCP_TEST_DATABASE_URL").expect("MCP_TEST_DATABASE_URL is not set");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&url)
+            .await
+            .expect("connect to the scratch database");
+
+        sqlx::query(
+            "INSERT INTO app_settings (key, value) VALUES ('mcp_service_token', $1)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(crate::api::soc::bearer::token_hash(
+            "live-test-service-token",
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // A re-run against the same scratch database starts with the
+        // previous run's rows still present; remove them first.
+        sqlx::query(
+            "DELETE FROM stream WHERE service_id IN \
+             (SELECT id FROM service WHERE name IN ('dup', 'solo'))",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM service WHERE name IN ('dup', 'solo')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        for (name, port) in [("dup", 80), ("dup", 443), ("solo", 8080)] {
+            sqlx::query("INSERT INTO service (name, port, protocol) VALUES ($1, $2, 'TCP')")
+                .bind(name)
+                .bind(port)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO stream (src_ip, src_port, dst_ip, dst_port, protocol, active, service_id, agent_id)
+            SELECT '10.10.0.6', 40001, '10.10.0.9', s.port, 'TCP', FALSE, s.id, 'vulnbox2'
+            FROM service s WHERE s.name IN ('dup', 'solo')
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let app = actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(web::Data::new(pool.clone()))
+                .service(web::scope("/api").configure(config)),
+        )
+        .await;
+        let get = |uri: &str| {
+            actix_web::test::TestRequest::get()
+                .uri(uri)
+                .insert_header(("Authorization", "Bearer live-test-service-token"))
+                .to_request()
+        };
+
+        let resp = actix_web::test::call_service(&app, get("/api/mcp/services")).await;
+        let status = resp.status();
+        let body: serde_json::Value = actix_web::test::read_body_json(resp).await;
+        assert_eq!(status, 200, "services list: {}", body["error"]);
+        let rows = body.as_array().expect("services is an array");
+        assert_eq!(rows[0]["name"], "dup", "grouped rows are ordered by name");
+        let ids: Vec<i64> = rows[0]["ids"]
+            .as_array()
+            .expect("ids is an array")
+            .iter()
+            .map(|v| v.as_i64().expect("id is an integer"))
+            .collect();
+        assert_eq!(ids.len(), 2, "dup has one id per port row");
+        assert!(ids[0] < ids[1], "ids are in ascending order");
+        let ports: Vec<i64> = rows[0]["ports"]
+            .as_array()
+            .expect("ports is an array")
+            .iter()
+            .map(|v| v.as_i64().expect("port is an integer"))
+            .collect();
+        assert_eq!(ports, vec![80, 443], "ports follow the id order");
+        let solo = rows
+            .iter()
+            .find(|r| r["name"] == "solo")
+            .expect("solo is listed");
+        assert_eq!(solo["ports"], json!([8080]));
+
+        let resp =
+            actix_web::test::call_service(&app, get("/api/mcp/streams?service_name=solo")).await;
+        let status = resp.status();
+        let body: serde_json::Value = actix_web::test::read_body_json(resp).await;
+        assert_eq!(status, 200, "service_name filter: {}", body["error"]);
+        let rows = body.as_array().expect("streams is an array");
+        assert_eq!(rows.len(), 1, "service_name=solo matches one stream");
+        assert_eq!(rows[0]["service_name"], "solo");
+    }
+
+    #[actix_web::test]
+    #[ignore = "needs a scratch Postgres initialized from database/init (MCP_TEST_DATABASE_URL)"]
+    async fn mcp_stream_tags_return_count_and_first_packet() {
+        let url = std::env::var("MCP_TEST_DATABASE_URL").expect("MCP_TEST_DATABASE_URL is not set");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&url)
+            .await
+            .expect("connect to the scratch database");
+
+        sqlx::query(
+            "INSERT INTO app_settings (key, value) VALUES ('mcp_service_token', $1)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(crate::api::soc::bearer::token_hash(
+            "live-test-service-token",
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // A re-run against the same scratch database starts with the
+        // previous run's rows still present; remove them first.
+        sqlx::query("DELETE FROM stream_tag WHERE tag_name = 'flag_a'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM stream WHERE agent_id = 'vulnbox3'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM tag_name WHERE name = 'flag_a'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM service WHERE name = 'live-flag-svc'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "INSERT INTO service (name, port, protocol) VALUES ('live-flag-svc', 8080, 'TCP')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let service_id: i64 =
+            sqlx::query_scalar("SELECT id FROM service WHERE name = 'live-flag-svc' LIMIT 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO stream (src_ip, src_port, dst_ip, dst_port, protocol, active, service_id, agent_id)
+            VALUES ('10.10.0.7', 40002, '10.10.0.9', 8080, 'TCP', FALSE, $1, 'vulnbox3')
+            "#,
+        )
+        .bind(service_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let stream_id: i64 = sqlx::query_scalar(
+            "SELECT id FROM stream WHERE agent_id = 'vulnbox3' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO tag_name (name, template_type, template, direction, action)
+            VALUES ('flag_a', 'substr', 'flag_a', 'in', 'flag')
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO stream_tag (stream_id, tag_name, count, first_packet_id, last_seen, in_count, out_count)
+            VALUES ($1, 'flag_a', 7, 42, 0, 7, 0)
+            "#,
+        )
+        .bind(stream_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let app = actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(web::Data::new(pool.clone()))
+                .app_data(web::Data::new(
+                    crate::api::packet::packet_service::PacketService::new_from_pgpool(
+                        pool.clone(),
+                    ),
+                ))
+                .app_data(web::Data::new(
+                    crate::api::stream::stream_service::StreamService::new_from_pgpool(
+                        pool.clone(),
+                    ),
+                ))
+                .app_data(web::Data::new(std::sync::Arc::new(
+                    crate::health::HealthMonitor::new(1000, 5000),
+                )))
+                .service(
+                    web::scope("/api")
+                        .configure(config)
+                        .configure(crate::api::stream::stream_config),
+                )
+                .service(web::resource("/__test_login").route(web::get().to(
+                    |req: HttpRequest| async move {
+                        actix_identity::Identity::login(&req.extensions(), "test-operator".into())
+                            .expect("identity login works");
+                        HttpResponse::Ok().finish()
+                    },
+                )))
+                .wrap(actix_identity::IdentityMiddleware::default())
+                .wrap(
+                    actix_session::SessionMiddleware::builder(
+                        actix_session::storage::CookieSessionStore::default(),
+                        actix_web::cookie::Key::generate(),
+                    )
+                    .build(),
+                ),
+        )
+        .await;
+        let get = |uri: &str| {
+            actix_web::test::TestRequest::get()
+                .uri(uri)
+                .insert_header(("Authorization", "Bearer live-test-service-token"))
+                .to_request()
+        };
+
+        let resp = actix_web::test::call_service(
+            &app,
+            get(&format!("/api/mcp/stream/{}/tags", stream_id)),
+        )
+        .await;
+        let status = resp.status();
+        let body: serde_json::Value = actix_web::test::read_body_json(resp).await;
+        assert_eq!(status, 200, "mcp tags: {}", body["error"]);
+        let tag = body
+            .as_array()
+            .expect("tags is an array")
+            .iter()
+            .find(|t| t["name"] == "flag_a")
+            .expect("flag_a is listed")
+            .clone();
+        assert_eq!(tag["count"], 7, "count comes from stream_tag.count");
+        assert_eq!(tag["direction"], "in");
+        assert_eq!(tag["first_packet_id"], 42);
+
+        let resp = actix_web::test::call_service(
+            &app,
+            get(&format!("/api/mcp/stream/{}/summary", stream_id)),
+        )
+        .await;
+        let status = resp.status();
+        let body: serde_json::Value = actix_web::test::read_body_json(resp).await;
+        assert_eq!(status, 200, "summary: {}", body["error"]);
+        let tag = body["tags"]
+            .as_array()
+            .expect("tags is an array")
+            .iter()
+            .find(|t| t["name"] == "flag_a")
+            .expect("flag_a is listed")
+            .clone();
+        assert_eq!(tag["count"], 7, "the summary carries the same counts");
+        assert_eq!(tag["direction"], "in");
+        assert_eq!(tag["first_packet_id"], 42);
+        assert_eq!(body["stream"]["direction"], "in");
+
+        let resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri("/__test_login")
+                .to_request(),
+        )
+        .await;
+        let cookie = resp
+            .response()
+            .headers()
+            .get_all("Set-Cookie")
+            .filter_map(|v| v.to_str().ok())
+            .map(|v| {
+                v.split(';')
+                    .next()
+                    .expect("cookie has a name=value part")
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert!(
+            !cookie.is_empty(),
+            "the login route issues a session cookie"
+        );
+
+        let resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri("/api/stream?limit=10")
+                .insert_header(("Cookie", cookie.as_str()))
+                .to_request(),
+        )
+        .await;
+        let status = resp.status();
+        let body: serde_json::Value = actix_web::test::read_body_json(resp).await;
+        assert_eq!(status, 200, "streams list: {}", body["error"]);
+        let row = body
+            .as_array()
+            .expect("streams is an array")
+            .iter()
+            .find(|r| r["id"] == stream_id)
+            .expect("the test stream is listed")
+            .clone();
+        let stat = row["tag_stats"]
+            .as_array()
+            .expect("tag_stats is an array")
+            .iter()
+            .find(|t| t["name"] == "flag_a")
+            .expect("flag_a has a tag_stat")
+            .clone();
+        assert_eq!(stat["count"], 7);
+        assert_eq!(stat["direction"], "in");
+        assert_eq!(stat["first_packet_id"], 42);
+        assert_eq!(row["direction"], "in");
     }
 }

@@ -714,16 +714,40 @@ fn valid_filter(
     template_type: &str,
     direction: &str,
     special_type: Option<&str>,
+    expression_source: Option<&str>,
 ) -> Result<(), HttpResponse> {
     let bad = |m: &str| HttpResponse::BadRequest().json(json!({"error": m}));
     if name.trim().is_empty() || name.chars().count() > 255 {
         return Err(bad("name must be 1-255 characters"));
     }
-    if template.trim().is_empty() || template.chars().count() > 255 {
-        return Err(bad("template must be 1-255 characters"));
+    if !["regex", "substr", "bsubstr", "expression"].contains(&template_type) {
+        return Err(bad(
+            "template_type must be regex, substr, bsubstr or expression",
+        ));
     }
-    if !["regex", "substr", "bsubstr"].contains(&template_type) {
-        return Err(bad("template_type must be regex, substr or bsubstr"));
+    if template_type == "expression" {
+        // The source carries all matching logic; a template would be dead
+        // data the analyzer never looks at.
+        if !template.trim().is_empty() {
+            return Err(bad("template must be empty for expression"));
+        }
+        let source = expression_source
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| bad("expression requires a non-empty expression_source"))?;
+        if source.chars().count() > filter_dsl::MAX_SOURCE_LEN {
+            return Err(bad("expression_source must be at most 4096 characters"));
+        }
+        if filter_dsl::compile(source).is_err() {
+            return Err(bad("expression_source does not compile"));
+        }
+    } else {
+        if template.trim().is_empty() || template.chars().count() > 255 {
+            return Err(bad("template must be 1-255 characters"));
+        }
+        if expression_source.is_some() {
+            return Err(bad("expression_source is only valid for expression"));
+        }
     }
     if !["in", "out", "both"].contains(&direction) {
         return Err(bad("direction must be in, out or both"));
@@ -744,6 +768,7 @@ fn tag_name_create(
     template: String,
     direction: String,
     special_type: Option<String>,
+    expression_source: Option<String>,
 ) -> TagNameCreate {
     // Unified-model defaults mirror the legacy MCP behavior: the filter is
     // enabled and applies globally to every service and agent.
@@ -758,7 +783,7 @@ fn tag_name_create(
         enabled: true,
         ip_network: None,
         ip_endpoint: None,
-        expression_source: None,
+        expression_source,
         service_targets_global: true,
         agent_targets_global: true,
         service_ids: Vec::new(),
@@ -783,6 +808,8 @@ pub struct FilterBody {
     pub template: String,
     pub direction: String,
     pub special_type: Option<String>,
+    #[serde(default)]
+    pub expression_source: Option<String>,
 }
 
 /// POST /api/mcp/control/filter (create_filter).
@@ -823,6 +850,7 @@ async fn create_filter(
         &body.template_type,
         &body.direction,
         body.special_type.as_deref(),
+        body.expression_source.as_deref(),
     ) {
         audit(
             "create_filter",
@@ -841,6 +869,7 @@ async fn create_filter(
         body.template.clone(),
         body.direction.clone(),
         body.special_type.clone(),
+        body.expression_source.clone(),
     );
     match tag_service.create_tag_name(create).await {
         Ok(tag) => {
@@ -891,6 +920,8 @@ pub struct FilterUpdateBody {
     pub template: String,
     pub direction: String,
     pub special_type: Option<String>,
+    #[serde(default)]
+    pub expression_source: Option<String>,
     pub enabled: Option<bool>,
 }
 
@@ -935,6 +966,7 @@ async fn update_filter(
         &body.template_type,
         &body.direction,
         body.special_type.as_deref(),
+        body.expression_source.as_deref(),
     ) {
         audit(
             "update_filter",
@@ -953,6 +985,7 @@ async fn update_filter(
         body.template.clone(),
         body.direction.clone(),
         body.special_type.clone(),
+        body.expression_source.clone(),
     );
     match tag_service.update_tag_name(id, create).await {
         Ok(tag) => {
@@ -1160,6 +1193,32 @@ async fn delete_filter(
             );
             HttpResponse::NotFound().json(json!({"error": "filter not found"}))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_filter_accepts_a_compiling_expression() {
+        assert!(
+            valid_filter(
+                "many packets to 8080",
+                "",
+                "expression",
+                "both",
+                None,
+                Some("stream_packet_count > 100 && dst_port == 8080"),
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn valid_filter_rejects_an_expression_without_source() {
+        assert!(valid_filter("no source", "", "expression", "both", None, None).is_err());
+        assert!(valid_filter("blank source", "", "expression", "both", None, Some("  ")).is_err());
     }
 }
 

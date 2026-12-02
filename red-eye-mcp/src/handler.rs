@@ -9,7 +9,9 @@ use rmcp::{ErrorData as McpError, ServerHandler};
 
 use crate::auth::AuthContext;
 use crate::state::DryRunStore;
-use crate::tools::{ToolClass, catalog, dispatch_mutation, dispatch_read, validate_args};
+use crate::tools::{
+    ToolClass, catalog, dispatch_mutation, dispatch_read, validate_args, with_health_mode,
+};
 
 use serde_json::Value;
 
@@ -117,6 +119,8 @@ impl ServerHandler for SocMcpServer {
         let result = if class == ToolClass::ReadOnly {
             if name == "get_selected_streams" {
                 self.selected_streams(&auth, &args).await
+            } else if name == "parse_url" || name == "make_url" {
+                crate::urls::run_tool(&name, &args, self.public_url.as_deref()).await
             } else {
                 dispatch_read(&self.backend, &name, &args).await
             }
@@ -126,9 +130,15 @@ impl ServerHandler for SocMcpServer {
         };
 
         match result {
-            Ok(value) => {
+            Ok(mut value) => {
                 if class == ToolClass::Mutation {
                     crate::audit::mutation_result(&auth, &name, "ok", "");
+                }
+                if name == "get_component_health" {
+                    value = with_health_mode(value, self.mode_read_only);
+                }
+                if class == ToolClass::ReadOnly && name != "parse_url" && name != "make_url" {
+                    crate::urls::decorate(&name, &mut value, self.public_url.as_deref());
                 }
                 // Structured JSON plus the same JSON as text: bounded
                 // clients can read either.
@@ -190,6 +200,7 @@ mod tests {
             mode: crate::config::Mode::ReadOnly,
             bind: "127.0.0.1:0".to_string(),
             public_url: None,
+            limits: crate::config::DEFAULT_LIMITS,
         };
         SocMcpServer {
             backend: Arc::new(crate::backend::BackendClient::new(&config).unwrap()),

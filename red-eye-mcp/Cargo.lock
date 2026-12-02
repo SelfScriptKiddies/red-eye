@@ -1098,6 +1098,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "env_logger",
+ "futures-util",
  "log",
  "reqwest",
  "rmcp",
@@ -1106,6 +1107,7 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "tokio-util",
+ "tower",
  "url",
 ]
 

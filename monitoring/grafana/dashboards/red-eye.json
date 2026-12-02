@@ -78,6 +78,13 @@
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
       "targets": [{ "expr": "rate(red_eye_tag_triggers_total[1m])", "legendFormat": "triggers/sec", "refId": "A" }],
       "fieldConfig": { "defaults": { "color": { "fixedColor": "yellow", "mode": "fixed" }, "custom": { "fillOpacity": 15 } } }
+    },
+    {
+      "type": "timeseries",
+      "title": "Flags per minute",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 20 },
+      "targets": [{ "expr": "sum by (direction) (increase(red_eye_flag_matches_total[1m]))", "legendFormat": "{{direction}}", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "fillOpacity": 15 } } }
     }
   ],
   "refresh": "10s",

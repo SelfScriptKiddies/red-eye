@@ -1,5 +1,5 @@
 use log::{debug, error, info, warn};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -17,6 +17,9 @@ pub struct ProcessedPacket {
     pub direction: String,
     pub stream_id: usize,
     pub payload: Vec<u8>,
+    /// IPv4 TTL / IPv6 hop limit at capture; stored per packet when the
+    /// packets.ttl column exists.
+    pub ttl: u8,
     pub triggers: Vec<(usize, usize, usize)>, // (filter_id, start_index, end_index)
     pub http_message: Option<HttpMessageData>,
     pub grpc_message: Option<GrpcMessageData>,
@@ -462,15 +465,19 @@ async fn flush_batch(
         }
     }
 
-    // 5. Maintain stream_tag INCREMENTALLY: upsert the distinct
-    //    (stream_id -> tag_name) pairs seen in this batch, so the streams
-    //    list never recomputes the tag x packets join (replaces the old
-    //    materialized view + its pg_notify refresh machinery).
+    // 5. Maintain stream_tag INCREMENTALLY: upsert the per-(stream, tag)
+    //    trigger counts seen in this batch (same batch as the packet
+    //    insert, so the streams list never recomputes the tag x packets
+    //    join), and add the direction totals to tag_match_counter.
     let filter_names = crate::filters::filter_names_snapshot();
-    let stream_tag_pairs = build_stream_tag_pairs(buffer, &filter_names);
-    if !stream_tag_pairs.is_empty() {
-        if let Err(e) = db.insert_stream_tags_batch(&stream_tag_pairs).await {
+    let tag_rows = build_stream_tag_upserts(&packet_ids, buffer, &filter_names);
+    if !tag_rows.is_empty() {
+        if let Err(e) = db.upsert_stream_tags(&tag_rows).await {
             error!("Batch stream_tag upsert failed: {:?}", e);
+        }
+        let match_counts = build_tag_match_counts(&tag_rows);
+        if let Err(e) = db.upsert_tag_match_counters(&match_counts).await {
+            error!("Batch tag_match_counter upsert failed: {:?}", e);
         }
     }
 
@@ -513,27 +520,89 @@ fn build_trigger_rows(
     rows
 }
 
-/// Build distinct (stream_id, tag_name) pairs for the stream_tag upsert.
-/// `names` maps filter_id -> tag_name (the same tag_name.name strings the
-/// old materialized view produced, so UI semantics don't change). Triggers
+/// One (stream, tag) row for the stream_tag upsert: how many triggers the
+/// batch added, how they split by direction, and the packet window covered.
+pub struct StreamTagUpsert {
+    pub stream_id: usize,
+    pub tag_name: String,
+    pub count: i64,
+    pub in_count: i64,
+    pub out_count: i64,
+    pub first_packet_id: i64,
+    pub last_seen: i64,
+}
+
+/// Build per-(stream, tag) upsert rows for a flushed batch. `packet_ids[i]`
+/// is the DB id of `buffer[i]`. Count is the number of triggers (a filter
+/// firing twice on one packet counts twice); in_count/out_count split by
+/// the packet direction, first_packet_id is the lowest packet id and
+/// last_seen the highest timestamp over the triggering packets. Triggers
 /// whose filter is no longer registered (removed mid-game) are skipped —
-/// losing one tag pair is acceptable degradation.
-fn build_stream_tag_pairs(
+/// losing one tag row is acceptable degradation.
+/// Flush accumulator for one (stream, tag) pair: count, in, out,
+/// first_packet_id, last_seen.
+type TagUpsertAcc = (i64, i64, i64, i64, i64);
+
+pub fn build_stream_tag_upserts(
+    packet_ids: &[i64],
     buffer: &[ProcessedPacket],
     names: &HashMap<u64, String>,
-) -> Vec<(usize, String)> {
-    let mut seen: HashSet<(usize, &str)> = HashSet::new();
-    let mut pairs: Vec<(usize, String)> = Vec::new();
-    for pkt in buffer {
+) -> Vec<StreamTagUpsert> {
+    let mut acc: HashMap<(usize, String), TagUpsertAcc> = HashMap::new();
+    for (idx, pkt) in buffer.iter().enumerate() {
+        let packet_id = packet_ids[idx];
+        let timestamp = pkt.timestamp_seconds as i64;
+        let inbound = pkt.direction == "inbound";
         for &(filter_id, _, _) in &pkt.triggers {
             if let Some(name) = names.get(&(filter_id as u64)) {
-                if seen.insert((pkt.stream_id, name.as_str())) {
-                    pairs.push((pkt.stream_id, name.clone()));
+                let entry = acc
+                    .entry((pkt.stream_id, name.clone()))
+                    .or_insert((0, 0, 0, packet_id, timestamp));
+                entry.0 += 1;
+                if inbound {
+                    entry.1 += 1;
+                } else {
+                    entry.2 += 1;
+                }
+                if packet_id < entry.3 {
+                    entry.3 = packet_id;
+                }
+                if timestamp > entry.4 {
+                    entry.4 = timestamp;
                 }
             }
         }
     }
-    pairs
+    acc.into_iter()
+        .map(
+            |((stream_id, tag_name), (count, in_c, out_c, first, last))| StreamTagUpsert {
+                stream_id,
+                tag_name,
+                count,
+                in_count: in_c,
+                out_count: out_c,
+                first_packet_id: first,
+                last_seen: last,
+            },
+        )
+        .collect()
+}
+
+/// Per tag name across the batch: the summed direction counts for the
+/// tag_match_counter table.
+pub fn build_tag_match_counts(rows: &[StreamTagUpsert]) -> Vec<(String, i64, i64)> {
+    let mut acc: HashMap<&str, (i64, i64)> = HashMap::new();
+    for r in rows {
+        let entry = acc.entry(r.tag_name.as_str()).or_insert((0, 0));
+        entry.0 += r.in_count;
+        entry.1 += r.out_count;
+    }
+    let mut out: Vec<(String, i64, i64)> = acc
+        .into_iter()
+        .map(|(name, (in_c, out_c))| (name.to_string(), in_c, out_c))
+        .collect();
+    out.sort();
+    out
 }
 
 /// Insert the packet batch, retrying once after a short backoff on error or
@@ -573,6 +642,7 @@ async fn insert_packets_with_retry(db: &DB, buffer: &[ProcessedPacket]) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn packet(timestamp_seconds: u64, triggers: Vec<(usize, usize, usize)>) -> ProcessedPacket {
         ProcessedPacket {
@@ -581,6 +651,7 @@ mod tests {
             direction: "inbound".to_string(),
             stream_id: 1,
             payload: vec![],
+            ttl: 64,
             triggers,
             http_message: None,
             grpc_message: None,
@@ -623,57 +694,105 @@ mod tests {
     }
 
     #[test]
-    fn stream_tag_pairs_dedup_across_packets_and_triggers() {
-        // Same (stream, filter) firing on many packets and twice on one
-        // packet must yield ONE pair; different streams and filters each
-        // get their own pair.
+    fn stream_tag_upserts_count_every_trigger_with_direction() {
+        // Two inbound packets matching filter 10 and one outbound matching
+        // filter 11: per-(stream, tag) rows carry the trigger count, the
+        // direction split, the lowest packet id and the latest timestamp.
         let buffer = vec![
             packet(1_000, vec![(10, 0, 5)]),
-            packet(1_001, vec![(10, 1, 4), (10, 2, 8)]), // same filter again
-            packet(1_002, vec![(11, 0, 3)]),             // different filter, same stream
+            packet(1_001, vec![(10, 1, 4)]),
+            {
+                let mut outbound = packet(1_002, vec![(11, 0, 3)]);
+                outbound.direction = "outbound".to_string();
+                outbound
+            },
         ];
-        // packet() helper pins stream_id=1; patch the third packet to
-        // another stream to cover the cross-stream case.
-        let mut other_stream = packet(1_003, vec![(10, 0, 2)]);
-        other_stream.stream_id = 2;
-
-        let mut buffer = buffer;
-        buffer.push(other_stream);
 
         let mut names: HashMap<u64, String> = HashMap::new();
         names.insert(10u64, "flag_leak".to_string());
         names.insert(11u64, "exploit".to_string());
 
-        let mut pairs = build_stream_tag_pairs(&buffer, &names);
-        pairs.sort();
+        let mut rows = build_stream_tag_upserts(&[101, 102, 103], &buffer, &names);
+        rows.sort_by(|a, b| a.tag_name.cmp(&b.tag_name));
 
-        assert_eq!(
-            pairs,
-            vec![
-                (1, "exploit".to_string()),
-                (1, "flag_leak".to_string()),
-                (2, "flag_leak".to_string()),
-            ]
-        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].stream_id, 1);
+        assert_eq!(rows[0].tag_name, "exploit");
+        assert_eq!(rows[0].count, 1);
+        assert_eq!(rows[0].in_count, 0);
+        assert_eq!(rows[0].out_count, 1);
+        assert_eq!(rows[0].first_packet_id, 103);
+        assert_eq!(rows[0].last_seen, 1_002);
+        assert_eq!(rows[1].stream_id, 1);
+        assert_eq!(rows[1].tag_name, "flag_leak");
+        assert_eq!(rows[1].count, 2);
+        assert_eq!(rows[1].in_count, 2);
+        assert_eq!(rows[1].out_count, 0);
+        assert_eq!(rows[1].first_packet_id, 101);
+        assert_eq!(rows[1].last_seen, 1_001);
     }
 
     #[test]
-    fn stream_tag_pairs_skip_unknown_filter_ids() {
+    fn stream_tag_upserts_skip_unknown_filter_ids() {
         // Filter removed mid-game: no name mapping -> skip, no panic, no
         // placeholder garbage in stream_tag.
         let buffer = vec![packet(1_000, vec![(999, 0, 5), (10, 1, 2)])];
         let mut names: HashMap<u64, String> = HashMap::new();
         names.insert(10u64, "flag_leak".to_string());
 
-        let pairs = build_stream_tag_pairs(&buffer, &names);
-        assert_eq!(pairs, vec![(1, "flag_leak".to_string())]);
+        let rows = build_stream_tag_upserts(&[201], &buffer, &names);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].stream_id, 1);
+        assert_eq!(rows[0].tag_name, "flag_leak");
+        assert_eq!(rows[0].count, 1);
+        assert_eq!(rows[0].in_count, 1);
+        assert_eq!(rows[0].out_count, 0);
+        assert_eq!(rows[0].first_packet_id, 201);
+        assert_eq!(rows[0].last_seen, 1_000);
     }
 
     #[test]
-    fn stream_tag_pairs_empty_when_no_triggers() {
-        let buffer = vec![packet(1_000, vec![])];
-        let names: HashMap<u64, String> = HashMap::new();
-        assert!(build_stream_tag_pairs(&buffer, &names).is_empty());
+    fn tag_match_counts_sum_per_tag_and_direction() {
+        let rows = vec![
+            StreamTagUpsert {
+                stream_id: 1,
+                tag_name: "flag_leak".to_string(),
+                count: 2,
+                in_count: 2,
+                out_count: 0,
+                first_packet_id: 101,
+                last_seen: 1_001,
+            },
+            StreamTagUpsert {
+                stream_id: 2,
+                tag_name: "flag_leak".to_string(),
+                count: 1,
+                in_count: 0,
+                out_count: 1,
+                first_packet_id: 202,
+                last_seen: 1_003,
+            },
+            StreamTagUpsert {
+                stream_id: 1,
+                tag_name: "exploit".to_string(),
+                count: 1,
+                in_count: 1,
+                out_count: 0,
+                first_packet_id: 103,
+                last_seen: 1_002,
+            },
+        ];
+
+        let mut counts = build_tag_match_counts(&rows);
+        counts.sort();
+
+        assert_eq!(
+            counts,
+            vec![
+                ("exploit".to_string(), 1, 0),
+                ("flag_leak".to_string(), 2, 1),
+            ]
+        );
     }
 
     #[test]

@@ -509,7 +509,7 @@ checksum = "ace50bade8e6234aa140d9a2f552bbee1db4d353f69b8217bc503490fc1a9f26"
 
 [[package]]
 name = "backend"
-version = "0.3.2"
+version = "0.3.8"
 dependencies = [
  "actix",
  "actix-identity",
@@ -1383,6 +1383,9 @@ checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 [[package]]
 name = "filter-dsl"
 version = "0.1.0"
+dependencies = [
+ "regex",
+]
 
 [[package]]
 name = "fixedbitset"

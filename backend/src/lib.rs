@@ -76,6 +76,28 @@ async fn ensure_default_partitions(pool: &sqlx::PgPool) -> Result<(), sqlx::Erro
     Ok(())
 }
 
+// Partition DDL can queue behind long-held locks from ingest or cleanup;
+// the 500 ms lock timeout fails the attempt fast instead of stalling the
+// tick, and the retries spread the attempts over one tick.
+fn next_partition_attempt(attempt: u32) -> Option<std::time::Duration> {
+    match attempt {
+        0..=2 => Some(std::time::Duration::from_secs(1)),
+        _ => None,
+    }
+}
+
+async fn create_current_partitions(pool: &sqlx::PgPool) -> Result<i32, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL lock_timeout = '500ms'")
+        .execute(&mut *tx)
+        .await?;
+    let created = sqlx::query_scalar::<_, i32>("SELECT ensure_current_partitions(60, 120, 300)")
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(created)
+}
+
 fn init() -> ApplicationConfig {
     let config: ApplicationConfig = match ApplicationConfig::parse() {
         Ok(config) => config,
@@ -212,16 +234,30 @@ pub async fn run() -> std::io::Result<()> {
                 // range partition cannot be created because rows for that
                 // range already sit in DEFAULT — those rows keep landing in
                 // DEFAULT until an operator resolves the overlap.
-                match sqlx::query_scalar::<_, i32>("SELECT ensure_current_partitions(60, 120, 300)")
-                    .fetch_one(&cleanup_pool)
-                    .await
-                {
-                    Ok(created) => {
-                        if created > 0 {
-                            debug!("Created {} new partitions", created);
+                let mut attempt: u32 = 0;
+                loop {
+                    match create_current_partitions(&cleanup_pool).await {
+                        Ok(created) => {
+                            if created > 0 {
+                                debug!("Created {} new partitions", created);
+                            }
+                            break;
                         }
+                        Err(e) => match next_partition_attempt(attempt) {
+                            Some(pause) => {
+                                warn!(
+                                    "Partition creation attempt {} failed, retrying: {}",
+                                    attempt, e
+                                );
+                                attempt += 1;
+                                tokio::time::sleep(pause).await;
+                            }
+                            None => {
+                                warn!("Failed to create partitions, done next tick: {}", e);
+                                break;
+                            }
+                        },
                     }
-                    Err(e) => error!("Failed to create partitions: {}", e),
                 }
 
                 // Runtime DEFAULT-partition ensure (idempotent, live-safe:
@@ -618,4 +654,18 @@ pub async fn run() -> std::io::Result<()> {
     .bind((config.web_host, config.web_port))?
     .run()
     .await
+}
+
+#[cfg(test)]
+mod partition_retry_tests {
+    use super::next_partition_attempt;
+    use std::time::Duration;
+
+    #[test]
+    fn next_partition_attempt_pauses_three_times() {
+        assert_eq!(next_partition_attempt(0), Some(Duration::from_secs(1)));
+        assert_eq!(next_partition_attempt(1), Some(Duration::from_secs(1)));
+        assert_eq!(next_partition_attempt(2), Some(Duration::from_secs(1)));
+        assert_eq!(next_partition_attempt(3), None);
+    }
 }

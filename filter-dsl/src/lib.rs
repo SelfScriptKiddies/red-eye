@@ -35,3 +35,11 @@ pub const MAX_EVAL_STEPS: usize = 1000;
 /// Longer payloads still evaluate (matches beyond the limit are out of
 /// scope by definition); the limit bounds per-packet scan cost.
 pub const MAX_INSPECTED_PAYLOAD_BYTES: usize = 65536;
+
+/// Maximum `regex_match` pattern length in characters. Bounds compile
+/// time and keeps a hostile mega-pattern out of the persisted AST.
+pub const MAX_REGEX_PATTERN_LEN: usize = 255;
+
+/// Compiled-size budget handed to the regex builder; a pattern whose
+/// automaton exceeds it is rejected at save time, never at match time.
+pub const MAX_REGEX_COMPILED_SIZE: usize = 1_000_000;

@@ -5,3 +5,4 @@ edition = "2021"
 description = "Bounded CEL-style expression DSL shared by the red-eye analyzer and agent"
 
 [dependencies]
+regex = "1"

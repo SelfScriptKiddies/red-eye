@@ -4,14 +4,17 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use crate::config::{
-    DRYRUN_MAX_OPS, DRYRUN_TTL_SECS, MAX_SESSIONS, RATE_LIMIT_PER_ADDR, RATE_LIMIT_PER_TOKEN,
-    RATE_WINDOW_SECS, SESSION_IDLE_SECS,
-};
+use crate::config::{DRYRUN_MAX_OPS, DRYRUN_TTL_SECS};
 
 // Bounded in-process state: rate limiter, session tracker, one-shot
 // dry-run operation store. Every map has a hard cap and stale-entry
 // eviction so a flood cannot grow memory.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Allowed,
+    Limited { retry_after_secs: u64 },
+}
 
 pub fn token_hash(token: &str) -> String {
     let mut h = Sha256::new();
@@ -32,32 +35,27 @@ struct WindowCounter {
 pub struct RateLimiter {
     entries: Mutex<HashMap<String, WindowCounter>>,
     limit: u32,
+    window_secs: u64,
 }
 
 impl RateLimiter {
-    fn new(limit: u32) -> Self {
+    pub fn new(limit: u32, window_secs: u64) -> Self {
         RateLimiter {
             entries: Mutex::new(HashMap::new()),
             limit,
+            window_secs,
         }
     }
 
-    pub fn per_token() -> Self {
-        Self::new(RATE_LIMIT_PER_TOKEN)
-    }
-
-    pub fn per_addr() -> Self {
-        Self::new(RATE_LIMIT_PER_ADDR)
-    }
-
-    /// Some(true) = allowed, Some(false) = over limit, None = lock
-    /// poisoned (fail closed upstream).
-    pub fn check(&self, key: &str) -> Option<bool> {
+    /// Some(Allowed) = under the limit, Some(Limited) = over the limit
+    /// with the seconds left in the window, None = lock poisoned (fail
+    /// closed upstream).
+    pub fn check(&self, key: &str) -> Option<Verdict> {
         let mut entries = self.entries.lock().ok()?;
         let now = now_secs();
         // Hard cap on tracked keys; evict expired first.
         if entries.len() > 2000 {
-            entries.retain(|_, w| now - w.window_start < RATE_WINDOW_SECS * 2);
+            entries.retain(|_, w| now - w.window_start < self.window_secs * 2);
         }
         if entries.len() > 4000 {
             entries.clear();
@@ -66,23 +64,32 @@ impl RateLimiter {
             window_start: now,
             count: 0,
         });
-        if now - w.window_start >= RATE_WINDOW_SECS {
+        if now - w.window_start >= self.window_secs {
             w.window_start = now;
             w.count = 0;
         }
         w.count += 1;
-        Some(w.count <= self.limit)
+        if w.count <= self.limit {
+            return Some(Verdict::Allowed);
+        }
+        Some(Verdict::Limited {
+            retry_after_secs: (self.window_secs - (now - w.window_start)).max(1),
+        })
     }
 }
 
 pub struct SessionTracker {
     last_seen: Mutex<HashMap<String, Instant>>,
+    idle_secs: u64,
+    max_sessions: usize,
 }
 
 impl SessionTracker {
-    pub fn new() -> Self {
+    pub fn new(idle_secs: u64, max_sessions: usize) -> Self {
         SessionTracker {
             last_seen: Mutex::new(HashMap::new()),
+            idle_secs,
+            max_sessions,
         }
     }
 
@@ -91,12 +98,12 @@ impl SessionTracker {
     pub fn touch(&self, session_id: &str) -> Option<bool> {
         let mut map = self.last_seen.lock().ok()?;
         let now = Instant::now();
-        map.retain(|_, t| now.duration_since(*t) < Duration::from_secs(SESSION_IDLE_SECS));
+        map.retain(|_, t| now.duration_since(*t) < Duration::from_secs(self.idle_secs));
         if let Some(t) = map.get_mut(session_id) {
             *t = now;
             return Some(true);
         }
-        if map.len() >= MAX_SESSIONS {
+        if map.len() >= self.max_sessions {
             return Some(false);
         }
         map.insert(session_id.to_string(), now);
@@ -191,12 +198,34 @@ mod tests {
 
     #[test]
     fn rate_limiter_counts_within_window() {
-        let rl = RateLimiter::new(3);
-        assert_eq!(rl.check("t"), Some(true));
-        assert_eq!(rl.check("t"), Some(true));
-        assert_eq!(rl.check("t"), Some(true));
-        assert_eq!(rl.check("t"), Some(false));
-        assert_eq!(rl.check("other"), Some(true));
+        let rl = RateLimiter::new(3, 60);
+        assert!(matches!(rl.check("t"), Some(Verdict::Allowed)));
+        assert!(matches!(rl.check("t"), Some(Verdict::Allowed)));
+        assert!(matches!(rl.check("t"), Some(Verdict::Allowed)));
+        assert!(matches!(rl.check("t"), Some(Verdict::Limited { .. })));
+        assert!(matches!(rl.check("other"), Some(Verdict::Allowed)));
+    }
+
+    #[test]
+    fn rate_limiter_reports_retry_after() {
+        let rl = RateLimiter::new(3, 60);
+        assert_eq!(rl.check("t"), Some(Verdict::Allowed));
+        assert_eq!(rl.check("t"), Some(Verdict::Allowed));
+        assert_eq!(rl.check("t"), Some(Verdict::Allowed));
+        match rl.check("t") {
+            Some(Verdict::Limited { retry_after_secs }) => {
+                assert!((1..=60).contains(&retry_after_secs));
+            }
+            other => panic!("expected Limited, got {:?}", other),
+        }
+        assert_eq!(rl.check("other"), Some(Verdict::Allowed));
+    }
+
+    #[test]
+    fn session_tracker_idle_is_configurable() {
+        let st = SessionTracker::new(0, 16);
+        assert!(st.touch("s1") == Some(true));
+        assert!(st.touch("s1") == Some(true));
     }
 
     #[test]
@@ -231,7 +260,7 @@ mod tests {
 
     #[test]
     fn session_tracker_caps_and_touches() {
-        let st = SessionTracker::new();
+        let st = SessionTracker::new(30 * 60, 64);
         assert!(st.touch("s1") == Some(true));
         assert!(st.touch("s1") == Some(true));
     }

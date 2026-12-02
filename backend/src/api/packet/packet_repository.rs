@@ -18,14 +18,14 @@ impl PacketRepository {
         // an explicit error, never as a silently missing packet.
         sqlx::query_as::<_, Packet>(
             r#"
-            SELECT id, timestamp, timestamp_microseconds, direction, stream_id, packet_data
+            SELECT id, timestamp, timestamp_microseconds, direction, stream_id, packet_data, ttl
             FROM (
-                SELECT DISTINCT ON (id) id, timestamp, timestamp_microseconds, direction, stream_id, packet_data
+                SELECT DISTINCT ON (id) id, timestamp, timestamp_microseconds, direction, stream_id, packet_data, ttl
                 FROM (
-                    SELECT id, timestamp, timestamp_microseconds, direction, stream_id, packet_data, 0 AS src
+                    SELECT id, timestamp, timestamp_microseconds, direction, stream_id, packet_data, ttl, 0 AS src
                     FROM packets WHERE id = $1
                     UNION ALL
-                    SELECT id, timestamp, timestamp_microseconds, direction, stream_id, packet_data, 1 AS src
+                    SELECT id, timestamp, timestamp_microseconds, direction, stream_id, packet_data, NULL AS ttl, 1 AS src
                     FROM saved_packet WHERE id = $1
                 ) u
                 ORDER BY id, src
@@ -48,14 +48,14 @@ impl PacketRepository {
         // are verbatim copies).
         sqlx::query_as::<_, Packet>(
             r#"
-            SELECT id, timestamp, timestamp_microseconds, direction, stream_id, packet_data
+            SELECT id, timestamp, timestamp_microseconds, direction, stream_id, packet_data, ttl
             FROM (
-                SELECT DISTINCT ON (id) id, timestamp, timestamp_microseconds, direction, stream_id, packet_data
+                SELECT DISTINCT ON (id) id, timestamp, timestamp_microseconds, direction, stream_id, packet_data, ttl
                 FROM (
-                    SELECT id, timestamp, timestamp_microseconds, direction, stream_id, packet_data, 0 AS src
+                    SELECT id, timestamp, timestamp_microseconds, direction, stream_id, packet_data, ttl, 0 AS src
                     FROM packets WHERE stream_id = $1
                     UNION ALL
-                    SELECT id, timestamp, timestamp_microseconds, direction, stream_id, packet_data, 1 AS src
+                    SELECT id, timestamp, timestamp_microseconds, direction, stream_id, packet_data, NULL AS ttl, 1 AS src
                     FROM saved_packet WHERE stream_id = $1
                 ) u
                 ORDER BY id, src

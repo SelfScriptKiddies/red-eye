@@ -1,3 +1,4 @@
+use crate::batch_flusher::StreamTagUpsert;
 use crate::configuration::ApplicationConfig;
 use crate::ethernet::{IpVersion, PacketInfo, Protocol};
 use crate::process_packet::Direction;
@@ -23,6 +24,7 @@ use std::net::IpAddr;
 fn encode_packets_copy_body_binary(
     ids: &[i64],
     packets: &[crate::batch_flusher::ProcessedPacket],
+    with_ttl: bool,
 ) -> Vec<u8> {
     fn push_i16be(out: &mut Vec<u8>, v: i16) {
         out.extend_from_slice(&v.to_be_bytes());
@@ -36,8 +38,11 @@ fn encode_packets_copy_body_binary(
         out.extend_from_slice(bytes);
     }
 
+    // Fixed per-row cost: field count + per-field length words + the
+    // fixed-size values (4 x i64, direction bytes, optional i16 ttl).
+    let fields = if with_ttl { 7 } else { 6 };
     let mut body: Vec<u8> = Vec::with_capacity(
-        packets.len() * (2 + 6 * 4 + 8 * 4 + 4)
+        packets.len() * (2 + fields * 4 + 8 * 4 + 4 + if with_ttl { 2 } else { 0 })
             + packets.iter().map(|p| p.payload.len() + 4).sum::<usize>(),
     );
     body.extend_from_slice(b"PGCOPY\n\xFF\r\n\x00"); // signature
@@ -49,7 +54,7 @@ fn encode_packets_copy_body_binary(
             "inbound" => b"dest",
             _ => b"orig",
         };
-        push_i16be(&mut body, 6); // 6 fields per tuple
+        push_i16be(&mut body, fields as i16);
         push_field(&mut body, &id.to_be_bytes());
         push_field(&mut body, &(pkt.timestamp_seconds as i64).to_be_bytes());
         push_field(
@@ -59,6 +64,9 @@ fn encode_packets_copy_body_binary(
         push_field(&mut body, direction_bytes);
         push_field(&mut body, &(pkt.stream_id as i64).to_be_bytes());
         push_field(&mut body, &pkt.payload);
+        if with_ttl {
+            push_field(&mut body, &(pkt.ttl as i16).to_be_bytes());
+        }
     }
 
     push_i16be(&mut body, -1); // end of data
@@ -67,6 +75,9 @@ fn encode_packets_copy_body_binary(
 
 pub struct DB {
     pgpool: PgPool,
+    /// Whether packets.ttl exists; detected once at startup. Until it is
+    /// seen, packet writes keep the 6-field format, never stopping.
+    ttl_column: bool,
 }
 
 /// Outcome of one idempotent HTTP message batch. `message_ids` holds
@@ -91,17 +102,34 @@ impl Clone for DB {
     fn clone(&self) -> Self {
         Self {
             pgpool: self.pgpool.clone(),
+            ttl_column: self.ttl_column,
         }
     }
 }
 
 impl DB {
     pub fn new(pgpool: PgPool) -> Self {
-        Self { pgpool }
+        Self {
+            pgpool,
+            ttl_column: false,
+        }
     }
 
     pub fn pool(&self) -> &PgPool {
         &self.pgpool
+    }
+
+    /// Detect the packets.ttl column once. False on any database without
+    /// the column.
+    pub async fn detect_ttl_column(&mut self) -> Result<(), Error> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'packets' AND column_name = 'ttl')",
+        )
+        .fetch_one(&self.pgpool)
+        .await?;
+        self.ttl_column = exists;
+        info!("packets.ttl column present: {}", exists);
+        Ok(())
     }
 
     /// Initialize database connection pool
@@ -120,7 +148,10 @@ impl DB {
             .await?;
 
         info!("Database connection pool successfully initialized");
-        Ok(Self { pgpool: pool })
+        Ok(Self {
+            pgpool: pool,
+            ttl_column: false,
+        })
     }
 
     pub async fn init(config: &ApplicationConfig) -> Result<Self, Error> {
@@ -135,7 +166,10 @@ impl DB {
                 config.db_schema
             ))
             .await?;
-        Ok(Self { pgpool: pool })
+        Ok(Self {
+            pgpool: pool,
+            ttl_column: false,
+        })
     }
 
     /// Get stream id from database
@@ -522,14 +556,18 @@ impl DB {
         ids: &[i64],
         packets: &[crate::batch_flusher::ProcessedPacket],
     ) -> Result<(), Error> {
-        // Build the binary COPY body.
-        let body = encode_packets_copy_body_binary(ids, packets);
+        // Build the binary COPY body; the column list matches the encoded
+        // tuple shape and only gains ttl once the column was detected.
+        let body = encode_packets_copy_body_binary(ids, packets, self.ttl_column);
+        let copy_sql = if self.ttl_column {
+            "COPY packets (id, timestamp, timestamp_microseconds, direction, stream_id, packet_data, ttl) FROM STDIN WITH (FORMAT binary)"
+        } else {
+            "COPY packets (id, timestamp, timestamp_microseconds, direction, stream_id, packet_data) FROM STDIN WITH (FORMAT binary)"
+        };
 
         // Stream it in on a dedicated connection.
         let mut conn = self.pgpool.acquire().await?;
-        let mut copy = conn
-            .copy_in_raw("COPY packets (id, timestamp, timestamp_microseconds, direction, stream_id, packet_data) FROM STDIN WITH (FORMAT binary)")
-            .await?;
+        let mut copy = conn.copy_in_raw(copy_sql).await?;
         if let Err(e) = copy.send(body.as_slice()).await {
             // Leave the connection in a clean state for the next pool user
             // (best effort; sqlx also recovers on drop).
@@ -552,26 +590,32 @@ impl DB {
         ids: &[i64],
         packets: &[crate::batch_flusher::ProcessedPacket],
     ) -> Result<(), Error> {
+        let columns = if self.ttl_column {
+            "INSERT INTO packets (id, timestamp, timestamp_microseconds, direction, stream_id, packet_data, ttl) VALUES "
+        } else {
+            "INSERT INTO packets (id, timestamp, timestamp_microseconds, direction, stream_id, packet_data) VALUES "
+        };
+        let params_per_row = if self.ttl_column { 7 } else { 6 };
+
         for (chunk_ids, chunk_packets) in ids.chunks(10_000).zip(packets.chunks(10_000)) {
-            let mut query = String::from(
-                "INSERT INTO packets (id, timestamp, timestamp_microseconds, direction, stream_id, packet_data) VALUES "
-            );
+            let mut query = String::from(columns);
             let mut param_idx = 1u32;
 
             for (i, _) in chunk_packets.iter().enumerate() {
                 if i > 0 {
                     query.push_str(", ");
                 }
-                query.push_str(&format!(
-                    "(${}, ${}, ${}, ${}, ${}, ${})",
-                    param_idx,
-                    param_idx + 1,
-                    param_idx + 2,
-                    param_idx + 3,
-                    param_idx + 4,
-                    param_idx + 5
-                ));
-                param_idx += 6;
+                let vars: Vec<String> = (0..params_per_row)
+                    .map(|off| {
+                        if off + 1 == params_per_row && self.ttl_column {
+                            format!("${}::smallint", param_idx + off)
+                        } else {
+                            format!("${}", param_idx + off)
+                        }
+                    })
+                    .collect();
+                query.push_str(&format!("({})", vars.join(", ")));
+                param_idx += params_per_row;
             }
             query.push_str(" ON CONFLICT (id, timestamp) DO NOTHING");
 
@@ -588,6 +632,9 @@ impl DB {
                     .bind(direction_str)
                     .bind(pkt.stream_id as i64)
                     .bind(&pkt.payload);
+                if self.ttl_column {
+                    q = q.bind(pkt.ttl as i16);
+                }
             }
 
             q.execute(&self.pgpool).await?;
@@ -1073,30 +1120,90 @@ impl DB {
             .map(|r| r.rows_affected())
     }
 
-    /// Batch upsert distinct (stream_id, tag_name) pairs into stream_tag.
-    /// Maintains the per-stream tag list INCREMENTALLY so the streams list
-    /// never recomputes the tag x packets join (the old materialized view).
-    /// Dedup by PK + ON CONFLICT DO NOTHING keeps this cheap and idempotent.
-    pub async fn insert_stream_tags_batch(&self, pairs: &[(usize, String)]) -> Result<(), Error> {
-        if pairs.is_empty() {
+    /// Batch upsert per-(stream, tag) rows into stream_tag, accumulating
+    /// the trigger counts across flushes. Maintains the per-stream tag
+    /// list INCREMENTALLY so the streams list never recomputes the tag x
+    /// packets join (the old materialized view).
+    pub async fn upsert_stream_tags(&self, rows: &[StreamTagUpsert]) -> Result<(), Error> {
+        if rows.is_empty() {
             return Ok(());
         }
 
-        let mut query = String::from("INSERT INTO stream_tag (stream_id, tag_name) VALUES ");
-        for (i, _) in pairs.iter().enumerate() {
+        let mut query = String::from(
+            "INSERT INTO stream_tag (stream_id, tag_name, count, first_packet_id, last_seen, in_count, out_count) VALUES ",
+        );
+        for (i, _) in rows.iter().enumerate() {
             if i > 0 {
                 query.push_str(", ");
             }
-            let base = i * 2;
-            query.push_str(&format!("(${}::bigint, ${}::text)", base + 1, base + 2));
+            let base = i * 7;
+            query.push_str(&format!(
+                "(${}::bigint, ${}::text, ${}::bigint, ${}::bigint, ${}::bigint, ${}::bigint, ${}::bigint)",
+                base + 1,
+                base + 2,
+                base + 3,
+                base + 4,
+                base + 5,
+                base + 6,
+                base + 7
+            ));
         }
-        query.push_str(" ON CONFLICT (stream_id, tag_name) DO NOTHING");
+        query.push_str(
+            " ON CONFLICT (stream_id, tag_name) DO UPDATE SET count = stream_tag.count + EXCLUDED.count, first_packet_id = COALESCE(stream_tag.first_packet_id, EXCLUDED.first_packet_id), last_seen = GREATEST(stream_tag.last_seen, EXCLUDED.last_seen), in_count = stream_tag.in_count + EXCLUDED.in_count, out_count = stream_tag.out_count + EXCLUDED.out_count",
+        );
 
         let mut q = sqlx::query(&query);
-        for (stream_id, tag_name) in pairs {
-            q = q.bind(*stream_id as i64).bind(tag_name);
+        for row in rows {
+            q = q
+                .bind(row.stream_id as i64)
+                .bind(&row.tag_name)
+                .bind(row.count)
+                .bind(row.first_packet_id)
+                .bind(row.last_seen)
+                .bind(row.in_count)
+                .bind(row.out_count);
         }
         q.execute(&self.pgpool).await.map(|_| ())
+    }
+
+    /// Batch upsert per-tag direction totals into tag_match_counter.
+    /// 100 tags per statement (200 rows) keeps the bind count small and
+    /// each chunk independently retryable.
+    pub async fn upsert_tag_match_counters(
+        &self,
+        rows: &[(String, i64, i64)],
+    ) -> Result<(), Error> {
+        for chunk in rows.chunks(100) {
+            let mut query =
+                String::from("INSERT INTO tag_match_counter (tag_name, direction, count) VALUES ");
+            for (i, _) in chunk.iter().enumerate() {
+                if i > 0 {
+                    query.push_str(", ");
+                }
+                let base = i * 3;
+                query.push_str(&format!(
+                    "(${}::text, 'in', ${}::bigint), (${}::text, 'out', ${}::bigint)",
+                    base + 1,
+                    base + 2,
+                    base + 3,
+                    base + 4
+                ));
+            }
+            query.push_str(
+                " ON CONFLICT (tag_name, direction) DO UPDATE SET count = tag_match_counter.count + EXCLUDED.count",
+            );
+
+            let mut q = sqlx::query(&query);
+            for (tag_name, in_count, out_count) in chunk {
+                q = q
+                    .bind(tag_name)
+                    .bind(*in_count)
+                    .bind(tag_name)
+                    .bind(*out_count);
+            }
+            q.execute(&self.pgpool).await.map(|_| ())?;
+        }
+        Ok(())
     }
 
     /// Load all proto files grouped by service_id.
@@ -1227,6 +1334,7 @@ mod tests {
             direction: direction.to_string(),
             stream_id,
             payload,
+            ttl: 64,
             triggers: vec![],
             http_message: None,
             grpc_message: None,
@@ -1234,11 +1342,55 @@ mod tests {
         }
     }
 
+    /// Without the ttl column the COPY body keeps today's 6-field tuples,
+    /// so a database that has not been migrated still ingests.
+    #[test]
+    fn copy_body_without_ttl_has_six_fields() {
+        let ids = [1i64];
+        let packets = vec![pkt(vec![0x01], "inbound", 1)];
+        let body = encode_packets_copy_body_binary(&ids, &packets, false);
+        // The i16 field count sits right after the 19-byte PGCOPY header.
+        let count = i16::from_be_bytes([body[19], body[20]]);
+        assert_eq!(count, 6);
+    }
+
+    /// With the column detected, every tuple carries the TTL as a
+    /// big-endian i16 (SMALLINT) in the seventh field.
+    #[test]
+    fn copy_body_with_ttl_writes_seven_fields() {
+        let ids = [1i64];
+        let packets = vec![pkt(vec![0x01], "inbound", 1)];
+        let body = encode_packets_copy_body_binary(&ids, &packets, true);
+
+        let mut p = 19usize;
+        let next_i16 = |p: &mut usize| -> i16 {
+            let v = i16::from_be_bytes([body[*p], body[*p + 1]]);
+            *p += 2;
+            v
+        };
+        let next_field = |p: &mut usize| -> Vec<u8> {
+            let len = i32::from_be_bytes(body[*p..*p + 4].try_into().unwrap()) as usize;
+            *p += 4;
+            let v = body[*p..*p + len].to_vec();
+            *p += len;
+            v
+        };
+
+        assert_eq!(next_i16(&mut p), 7);
+        for _ in 0..6 {
+            next_field(&mut p);
+        }
+        let ttl = next_field(&mut p);
+        assert_eq!(ttl, 64i16.to_be_bytes().to_vec());
+        assert_eq!(next_i16(&mut p), -1, "trailer");
+        assert_eq!(p, body.len(), "no trailing bytes");
+    }
+
     #[test]
     fn binary_copy_body_header_and_row_shape() {
         let ids = [7i64];
         let packets = vec![pkt(vec![0xde, 0xad], "inbound", 42)];
-        let body = encode_packets_copy_body_binary(&ids, &packets);
+        let body = encode_packets_copy_body_binary(&ids, &packets, false);
 
         // Signature + flags + ext len.
         assert_eq!(&body[..11], b"PGCOPY\n\xFF\r\n\x00");
@@ -1272,7 +1424,7 @@ mod tests {
 
     #[test]
     fn binary_copy_body_empty_payload_is_zero_length_field() {
-        let body = encode_packets_copy_body_binary(&[9i64], &[pkt(vec![], "outbound", 1)]);
+        let body = encode_packets_copy_body_binary(&[9i64], &[pkt(vec![], "outbound", 1)], false);
         // A zero-length field is length 0 and no bytes — the row must still
         // parse server-side (bytea '').
         assert!(body.windows(4).any(|w| w == 0i32.to_be_bytes()));
@@ -1408,7 +1560,7 @@ mod tests {
 
             let t0 = std::time::Instant::now();
             let ids: Vec<i64> = ids_csv.split(',').map(|s| s.parse().unwrap()).collect();
-            let body = encode_packets_copy_body_binary(&ids, &packets);
+            let body = encode_packets_copy_body_binary(&ids, &packets, false);
             let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
             let t0 = std::time::Instant::now();

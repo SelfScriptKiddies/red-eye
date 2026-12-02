@@ -44,6 +44,14 @@ lazy_static::lazy_static! {
     pub static ref TAG_TRIGGERS_TOTAL: IntGauge = IntGauge::with_opts(
         Opts::new("red_eye_tag_triggers_total", "Total tag triggers")
     ).unwrap();
+    pub static ref TAG_MATCHES_TOTAL: prometheus::IntGaugeVec = prometheus::IntGaugeVec::new(
+        Opts::new("red_eye_tag_matches_total", "Tag matches accumulated per tag name and direction"),
+        &["tag", "direction"]
+    ).unwrap();
+    pub static ref FLAG_MATCHES_TOTAL: prometheus::IntGaugeVec = prometheus::IntGaugeVec::new(
+        Opts::new("red_eye_flag_matches_total", "Flag-action tag matches per tag name and direction"),
+        &["tag", "direction"]
+    ).unwrap();
     pub static ref CONTROL_PLANE_REVISION: IntGauge = IntGauge::with_opts(
         Opts::new("red_eye_control_plane_revision", "Current control-plane configuration revision")
     ).unwrap();
@@ -215,6 +223,8 @@ pub fn register_metrics() {
     let _ = r.register(Box::new(GRPC_MESSAGES_TOTAL.clone()));
     let _ = r.register(Box::new(HTTP_MESSAGES_TOTAL.clone()));
     let _ = r.register(Box::new(TAG_TRIGGERS_TOTAL.clone()));
+    let _ = r.register(Box::new(TAG_MATCHES_TOTAL.clone()));
+    let _ = r.register(Box::new(FLAG_MATCHES_TOTAL.clone()));
     let _ = r.register(Box::new(CONTROL_PLANE_REVISION.clone()));
     let _ = r.register(Box::new(AGENTS_SYNC_PENDING.clone()));
     let _ = r.register(Box::new(AGENTS_SYNC_ERROR.clone()));
@@ -334,6 +344,34 @@ async fn refresh_gauges(
         .await
     {
         TAG_TRIGGERS_TOTAL.set(row);
+    }
+
+    // Per-tag match counters written by the analyzer flush. Both families
+    // reset first so a row that disappears (tag renamed) drops its old
+    // series instead of reporting a stale value.
+    TAG_MATCHES_TOTAL.reset();
+    FLAG_MATCHES_TOTAL.reset();
+    if let Ok(rows) = sqlx::query_as::<_, (String, String, i64, String)>(
+        r#"
+        SELECT c.tag_name, c.direction, c.count, COALESCE(tn.action, 'tag')
+        FROM tag_match_counter c
+        LEFT JOIN tag_name tn ON tn.name = c.tag_name
+        ORDER BY 1, 2
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    {
+        for (tag_name, direction, count, action) in rows {
+            TAG_MATCHES_TOTAL
+                .with_label_values(&[&tag_name, &direction])
+                .set(count);
+            if action == "flag" {
+                FLAG_MATCHES_TOTAL
+                    .with_label_values(&[&tag_name, &direction])
+                    .set(count);
+            }
+        }
     }
 
     // Total packets (approximate via pg_stat for performance)

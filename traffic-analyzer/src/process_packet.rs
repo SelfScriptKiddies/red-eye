@@ -372,6 +372,7 @@ impl PacketProcessor {
         // queue active=false for the deferred batch flush.
         if let Some(old_id) = self.cache.streams.remove_by_key(&key) {
             self.cache.mark_stream_closed(old_id);
+            self.cache.clear_stream_packets(old_id);
         }
 
         let stream_id = self
@@ -478,6 +479,7 @@ impl PacketProcessor {
             .find_stream_id(&packet, &direction, service_id, &context.agent_id)
             .await?;
         debug!("Stream ID: {:?}", stream_id);
+        let stream_packet_count = self.cache.bump_stream_packets(stream_id);
 
         // Checking all filters (direction-aware, target-aware, OR
         // semantics: every matching filter emits its own tag) and running
@@ -499,6 +501,8 @@ impl PacketProcessor {
                 Protocol::UDP => "UDP",
             },
             timestamp_secs: packet.timestamp_seconds,
+            ttl: u64::from(packet.ttl),
+            stream_packet_count,
             now_ms: now_epoch_ms(),
         };
         let matches = crate::filters::apply_filters(&filter_ctx);
@@ -639,6 +643,7 @@ impl PacketProcessor {
             direction: direction_str,
             stream_id,
             payload: packet.payload,
+            ttl: packet.ttl,
             triggers: trigger_tuples,
             http_message,
             grpc_message: None, // gRPC is nested inside http_message
@@ -829,6 +834,7 @@ mod tests {
             ip_version: crate::ethernet::IpVersion::IPv4,
             stream_id: None,
             tcp_flags: 0,
+            ttl: 64,
         }
     }
 
@@ -965,6 +971,7 @@ mod tests {
             ip_version: crate::ethernet::IpVersion::IPv4,
             stream_id: None,
             tcp_flags: 0,
+            ttl: 64,
         };
 
         let request_packet = PacketInfo {

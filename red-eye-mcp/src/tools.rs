@@ -42,7 +42,7 @@ pub fn catalog() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "list_services",
-            description: "List monitored services (id, name, port, protocol, assignment mode). No payloads.",
+            description: "List monitored services grouped by name: name, ids (one per port row), ports, protocols. Pass an id as search_streams service_id.",
             class: ToolClass::ReadOnly,
             schema: json!({"type": "object", "properties": {}}),
         },
@@ -54,12 +54,13 @@ pub fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "search_streams",
-            description: "Keyset-paginated stream search with bounded service, agent, tag, favorite, IP, protocol and time filters. Returns summaries, not payloads.",
+            description: "Keyset-paginated stream search. from_secs and to_secs are RELATIVE seconds back from now (from_secs=7200 is the last two hours). For a window in the past page with cursor_time (absolute unix seconds) and cursor_id (stream id) copied from the last row of the previous page. limit is 1..100, default 20. Results carry service_name and url.",
             class: ToolClass::ReadOnly,
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "service_id": {"type": "integer"},
+                    "service_id": {"type": "integer", "description": "one id from list_services; a name has one id per port"},
+                    "service_name": {"type": "string", "maxLength": 255, "description": "exact service name; narrows to the streams of every port row of that name"},
                     "agent_id": {"type": "string", "maxLength": 255},
                     "tag_id": {"type": "integer"},
                     "favorite": {"type": "boolean"},
@@ -193,6 +194,34 @@ pub fn catalog() -> Vec<ToolDef> {
                 "required": ["url"]
             }),
         },
+        ToolDef {
+            name: "parse_url",
+            description: "Parse a Red Eye packets link into its parameters: service (id or name), streams (ids), tag (name or id), from and to (unix seconds) and packet id. The link must be http(s) on the configured MCP_PUBLIC_URL origin when one is configured; unknown query parameters are ignored.",
+            class: ToolClass::ReadOnly,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "maxLength": 2048, "description": "link copied from the Red Eye UI"}
+                },
+                "required": ["url"]
+            }),
+        },
+        ToolDef {
+            name: "make_url",
+            description: "Build a Red Eye packets link in the canonical parameter order (service, streams, tag, from, to, packet; absent ones omitted). At most 25 streams; packet needs exactly one stream. Requires MCP_PUBLIC_URL.",
+            class: ToolClass::ReadOnly,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "service": {"type": ["string", "integer"], "description": "service id or exact name"},
+                    "streams": {"type": "array", "items": {"type": "integer"}, "maxItems": 25},
+                    "tag": {"type": ["string", "integer"], "description": "tag name or id"},
+                    "from": {"type": "integer", "description": "unix seconds"},
+                    "to": {"type": "integer", "description": "unix seconds"},
+                    "packet": {"type": "integer", "description": "packet id; needs exactly one stream"}
+                }
+            }),
+        },
         // ----- Full-control mutations: listed only for full_control
         // tokens in a full_control process; the backend re-checks the
         // service credential scope independently. -----
@@ -309,10 +338,11 @@ pub fn catalog() -> Vec<ToolDef> {
                 "properties": {
                     "name": {"type": "string", "maxLength": 255},
                     "color": {"type": "integer", "minimum": 0, "maximum": 360},
-                    "template_type": {"type": "string", "enum": ["regex", "substr", "bsubstr"]},
-                    "template": {"type": "string", "maxLength": 255},
+                    "template_type": {"type": "string", "enum": ["regex", "substr", "bsubstr", "expression"]},
+                    "template": {"type": "string", "maxLength": 255, "description": "payload pattern; empty for expression"},
                     "direction": {"type": "string", "enum": ["in", "out", "both"]},
                     "special_type": {"type": "string", "enum": ["flag", "alert", "block", "block_conn", "favorite"]},
+                    "expression_source": {"type": "string", "maxLength": 4096},
                     "expected_revision": {"type": "integer"},
                     "confirm": {"type": "boolean"},
                     "reason": {"type": "string", "maxLength": 500}
@@ -330,10 +360,11 @@ pub fn catalog() -> Vec<ToolDef> {
                     "filter_id": {"type": "integer"},
                     "name": {"type": "string", "maxLength": 255},
                     "color": {"type": "integer", "minimum": 0, "maximum": 360},
-                    "template_type": {"type": "string", "enum": ["regex", "substr", "bsubstr"]},
-                    "template": {"type": "string", "maxLength": 255},
+                    "template_type": {"type": "string", "enum": ["regex", "substr", "bsubstr", "expression"]},
+                    "template": {"type": "string", "maxLength": 255, "description": "payload pattern; empty for expression"},
                     "direction": {"type": "string", "enum": ["in", "out", "both"]},
                     "special_type": {"type": "string", "enum": ["flag", "alert", "block", "block_conn", "favorite"]},
+                    "expression_source": {"type": "string", "maxLength": 4096},
                     "enabled": {"type": "boolean"},
                     "expected_revision": {"type": "integer"},
                     "confirm": {"type": "boolean"},
@@ -515,6 +546,22 @@ pub fn needs_dryrun(tool: &str) -> bool {
             | "set_filter_enabled"
             | "remove_active_block"
     )
+}
+
+/// Health output names the process mode so the operator reading the tool
+/// result can tell what the session allows.
+pub fn with_health_mode(mut value: Value, mode_read_only: bool) -> Value {
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "mode".to_string(),
+            json!(if mode_read_only {
+                "read_only"
+            } else {
+                "full_control"
+            }),
+        );
+    }
+    value
 }
 
 pub async fn stream_summary(backend: &BackendClient, stream_id: i64) -> Result<Value, String> {
@@ -782,6 +829,7 @@ pub async fn dispatch_mutation(
                 "template",
                 "direction",
                 "special_type",
+                "expression_source",
             ] {
                 if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
                     body[k] = v.clone();
@@ -798,6 +846,7 @@ pub async fn dispatch_mutation(
                 "template",
                 "direction",
                 "special_type",
+                "expression_source",
                 "enabled",
             ] {
                 if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
@@ -840,7 +889,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_contains_the_exact_read_only_thirteen() {
+    fn catalog_contains_the_exact_read_only_fifteen() {
         let read: Vec<&str> = catalog()
             .iter()
             .filter(|t| t.class == ToolClass::ReadOnly)
@@ -860,6 +909,8 @@ mod tests {
             "get_soc_result",
             "get_component_health",
             "get_selected_streams",
+            "parse_url",
+            "make_url",
         ];
         assert_eq!(read, expected);
         let def = catalog()
@@ -936,5 +987,60 @@ mod tests {
         assert!(validate_args(Some(&deep_map)).is_err());
         let ok = json!({"stream_id": 1}).as_object().unwrap().clone();
         assert!(validate_args(Some(&ok)).is_ok());
+    }
+
+    #[test]
+    fn catalog_describes_relative_time_and_limits() {
+        let search = catalog()
+            .into_iter()
+            .find(|t| t.name == "search_streams")
+            .unwrap();
+        assert!(
+            search.description.contains("RELATIVE"),
+            "search_streams: {}",
+            search.description
+        );
+        assert!(search.description.contains("cursor_time"));
+        assert!(search.description.contains("1..100"));
+        assert!(search.schema["properties"]["service_name"].is_object());
+        let services = catalog()
+            .into_iter()
+            .find(|t| t.name == "list_services")
+            .unwrap();
+        assert!(
+            services.description.contains("one per port"),
+            "list_services: {}",
+            services.description
+        );
+    }
+
+    #[test]
+    fn health_result_names_the_mode() {
+        let base = json!({"db": true});
+        assert_eq!(with_health_mode(base.clone(), true)["mode"], "read_only");
+        assert_eq!(with_health_mode(base, false)["mode"], "full_control");
+    }
+
+    #[test]
+    fn create_filter_schema_accepts_expressions() {
+        let def = catalog()
+            .into_iter()
+            .find(|t| t.name == "create_filter")
+            .unwrap();
+        assert_eq!(
+            def.schema["properties"]["template_type"]["enum"],
+            json!(["regex", "substr", "bsubstr", "expression"])
+        );
+        assert_eq!(
+            def.schema["properties"]["expression_source"]["maxLength"],
+            json!(4096)
+        );
+        assert!(
+            def.schema["properties"]["template"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("expression"),
+            "template description must mention expression"
+        );
     }
 }

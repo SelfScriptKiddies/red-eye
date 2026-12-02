@@ -236,6 +236,12 @@ python3 test_grpc_service.py http://YOUR_IP:31337
 |----------|-------------|---------|
 | `MCP_SERVICE_TOKEN` | red-eye-mcp service credential for backend API calls | empty (MCP fail-closed) |
 | `MCP_PUBLIC_URL` | public origin of the Red Eye UI; `get_selected_streams` accepts only links on this origin | empty (tool fails closed) |
+| `MCP_RATE_LIMIT_TOKEN` | calls per token per rate window | 300 |
+| `MCP_RATE_LIMIT_ADDR` | calls per source address per rate window | 600 |
+| `MCP_RATE_WINDOW_SECS` | rate window in seconds | 60 |
+| `MCP_MAX_CONCURRENT` | concurrent MCP calls in flight | 8 |
+| `MCP_SESSION_IDLE_SECS` | MCP session idle time in seconds | 28800 |
+| `MCP_MAX_SESSIONS` | maximum concurrent MCP sessions (released by client DELETE) | 256 |
 | `SOC_WORKER_TOKEN` | soc-worker job credential for backend API calls | empty (worker retries) |
 | `MCP_TOKEN` | read-only MCP token the worker uses for evidence | empty |
 
