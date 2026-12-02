@@ -298,11 +298,17 @@ def case_a5(client, env):
     row = default[0] if default else None
     filters = [
         ("service_id", {"service_id": (row.get("service_id") or 0) if row else 0}),
-        ("service_name", {"service_name": (row.get("service_name") or "matrix-none")}),
-        ("agent_id", {"agent_id": (row.get("agent_id") or "matrix-none")}),
-        ("protocol", {"protocol": (row.get("protocol") or "TCP")}),
+        (
+            "service_name",
+            {"service_name": (row.get("service_name") or "matrix-none") if row else "matrix-none"},
+        ),
+        (
+            "agent_id",
+            {"agent_id": (row.get("agent_id") or "matrix-none") if row else "matrix-none"},
+        ),
+        ("protocol", {"protocol": (row.get("protocol") or "TCP") if row else "TCP"}),
         ("favorite", {"favorite": True}),
-        ("ip", {"ip": (row.get("src_ip") or "10.0.0.1")}),
+        ("ip", {"ip": (row.get("src_ip") or "10.0.0.1") if row else "10.0.0.1"}),
         ("window", {"from_secs": 7200, "to_secs": 0}),
     ]
     failed = []
