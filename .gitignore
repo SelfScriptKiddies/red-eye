@@ -6,3 +6,5 @@ backend/config.toml
 tests/docker/red-eye-agent
 .playwright-mcp/
 docs/superpowers/
+
+__pycache__/
