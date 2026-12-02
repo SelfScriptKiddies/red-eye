@@ -14,9 +14,9 @@ use crate::api::soc::settings::MCP_SERVICE_TOKEN;
 // pattern 3..128 printable ASCII, limit <= 100, window <= 5 minutes,
 // statement_timeout 2s on the search statement.
 
-const DEFAULT_LIMIT: i64 = 50;
-const MAX_LIMIT: i64 = 100;
-const MAX_WINDOW_MS: i64 = 300_000;
+pub(crate) const SEARCH_DEFAULT_LIMIT: i64 = 50;
+pub(crate) const MAX_LIMIT: i64 = 100;
+pub(crate) const MAX_WINDOW_MS: i64 = 300_000;
 const SNIPPET_CONTEXT: i64 = 60;
 const STATEMENT_TIMEOUT_SQL: &str = "SET LOCAL statement_timeout = '2s'";
 
@@ -59,7 +59,7 @@ fn is_valid_pattern(p: &str) -> bool {
 }
 
 // ILIKE treats % and _ as wildcards; the caller means them literally.
-fn escape_like(p: &str) -> String {
+pub(crate) fn escape_like(p: &str) -> String {
     let mut out = String::with_capacity(p.len() + 2);
     out.push('%');
     for c in p.chars() {
@@ -70,6 +70,26 @@ fn escape_like(p: &str) -> String {
     }
     out.push('%');
     out
+}
+
+/// A missing bound is derived so the window never exceeds the cap; only
+/// an explicitly wide window is rejected.
+pub(crate) fn resolve_window(
+    start_time: Option<i64>,
+    end_time: Option<i64>,
+) -> Result<(i64, i64), HttpResponse> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let end = end_time.unwrap_or_else(|| start_time.map_or(now, |s| s + MAX_WINDOW_MS));
+    let start = start_time.unwrap_or(end - MAX_WINDOW_MS);
+    if end - start > MAX_WINDOW_MS {
+        return Err(
+            HttpResponse::BadRequest().json(json!({"error": "window wider than five minutes"}))
+        );
+    }
+    Ok((start, end))
 }
 
 fn bad_pattern() -> HttpResponse {
@@ -89,21 +109,11 @@ async fn search(pool: &PgPool, q: SearchQuery) -> HttpResponse {
     if !is_valid_pattern(pattern) {
         return bad_pattern();
     }
-    let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-
-    // A missing bound is derived so the window never exceeds the cap;
-    // only an explicitly wide window is rejected.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let end = q
-        .end_time
-        .unwrap_or_else(|| q.start_time.map_or(now, |s| s + MAX_WINDOW_MS));
-    let start = q.start_time.unwrap_or(end - MAX_WINDOW_MS);
-    if end - start > MAX_WINDOW_MS {
-        return HttpResponse::BadRequest().json(json!({"error": "window wider than five minutes"}));
-    }
+    let limit = q.limit.unwrap_or(SEARCH_DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let (start, end) = match resolve_window(q.start_time, q.end_time) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
 
     // The payload text is projected only for the page, and the snippet is
     // cut in SQL, so a whole payload never leaves the database.

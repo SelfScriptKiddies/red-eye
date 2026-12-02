@@ -147,7 +147,8 @@ pub fn api_config(cfg: &mut web::ServiceConfig) {
         l7::get_http_messages,
         l7::get_http_message_full,
         l7::get_http_headers,
-        l7::search_by_header,
+        l7::search_http,
+        l7::search_grpc,
         l7::search_by_headers
     ),
     components(

@@ -6,10 +6,11 @@ pub mod user_agent_repository;
 pub mod user_agent_service;
 
 use actix_identity::Identity;
-use actix_web::{HttpResponse, Responder, get, post, web};
+use actix_web::{HttpRequest, HttpResponse, Responder, get, post, web};
 use serde::Deserialize;
+use serde_json::json;
 
-use self::l7_dto::{HeaderMatchMode, HeaderSearchQuery, HeaderSearchResult, HeaderSearchScope};
+use self::l7_dto::{HeaderMatchMode, HeaderSearchResult, HeaderSearchScope};
 use self::l7_service::L7Service;
 use self::user_agent_dto::UserAgentsQuery;
 use self::user_agent_service::{UaError, UserAgentService};
@@ -18,7 +19,10 @@ pub fn config(cfg: &mut web::ServiceConfig) {
     cfg.service(get_http_messages)
         .service(get_http_message_full)
         .service(get_http_headers)
-        .service(search_by_header)
+        .service(search_http)
+        .service(mcp_search_http)
+        .service(search_grpc)
+        .service(mcp_search_grpc)
         .service(search_by_headers)
         .service(get_grpc_messages)
         .service(get_service_user_agents);
@@ -92,44 +96,213 @@ async fn get_http_headers(
     }
 }
 
+/// One of header/path is required; the window and limit match the
+/// bounded search contract of /api/mcp/search.
+#[derive(Debug, Deserialize, utoipa::ToSchema, utoipa::IntoParams)]
+pub struct HttpSearchQuery {
+    /// Header name whose presence selects the message, ascii
+    /// case-insensitive.
+    #[serde(default)]
+    pub header: Option<String>,
+    /// Path substring, case-insensitive.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Exact monitored service name.
+    #[serde(default)]
+    pub service_name: Option<String>,
+    #[serde(default)]
+    pub start_time: Option<i64>,
+    #[serde(default)]
+    pub end_time: Option<i64>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema, utoipa::IntoParams)]
+pub struct GrpcSearchQuery {
+    /// Method name substring, case-insensitive.
+    #[serde(default)]
+    pub method: Option<String>,
+    /// Substring over the decoded body JSON, case-insensitive.
+    #[serde(default)]
+    pub message: Option<String>,
+    /// Exact monitored service name.
+    #[serde(default)]
+    pub service_name: Option<String>,
+    #[serde(default)]
+    pub start_time: Option<i64>,
+    #[serde(default)]
+    pub end_time: Option<i64>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+fn trimmed(v: &Option<String>) -> Option<&str> {
+    v.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn search_limit(limit: Option<i64>) -> i64 {
+    use crate::api::mcp::search::{MAX_LIMIT, SEARCH_DEFAULT_LIMIT};
+    limit.unwrap_or(SEARCH_DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
+}
+
+async fn http_search_answer(l7_service: &L7Service, q: HttpSearchQuery) -> HttpResponse {
+    let started = std::time::Instant::now();
+    let (header, path) = match (trimmed(&q.header), trimmed(&q.path)) {
+        (None, None) => {
+            return HttpResponse::BadRequest()
+                .json(json!({"error": "one of 'header' or 'path' is required"}));
+        }
+        (header, path) => (header, path),
+    };
+    let (start, end) = match crate::api::mcp::search::resolve_window(q.start_time, q.end_time) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let escaped_path = path.map(crate::api::mcp::search::escape_like);
+    match l7_service
+        .search_http_messages(
+            header,
+            escaped_path.as_deref(),
+            q.service_name.as_deref(),
+            start,
+            end,
+            search_limit(q.limit),
+        )
+        .await
+    {
+        Ok((rows, hits)) => HttpResponse::Ok().json(json!({
+            "hits": hits,
+            "items": rows.iter().map(|r| json!({
+                "message_id": r.message_id, "stream_id": r.stream_id,
+                "packet_id": r.packet_id, "timestamp": r.timestamp,
+                "is_request": r.is_request, "method": r.method,
+                "path": r.path, "status_code": r.status_code,
+            })).collect::<Vec<_>>(),
+            "truncated": hits > rows.len() as i64,
+            "took_ms": started.elapsed().as_millis() as i64,
+        })),
+        Err(e) => crate::api::sqlx_error_response(&e),
+    }
+}
+
+async fn grpc_search_answer(l7_service: &L7Service, q: GrpcSearchQuery) -> HttpResponse {
+    let started = std::time::Instant::now();
+    let (method, message) = match (trimmed(&q.method), trimmed(&q.message)) {
+        (None, None) => {
+            return HttpResponse::BadRequest()
+                .json(json!({"error": "one of 'method' or 'message' is required"}));
+        }
+        (method, message) => (method, message),
+    };
+    let (start, end) = match crate::api::mcp::search::resolve_window(q.start_time, q.end_time) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let escaped_method = method.map(crate::api::mcp::search::escape_like);
+    let escaped_message = message.map(crate::api::mcp::search::escape_like);
+    match l7_service
+        .search_grpc_messages(
+            escaped_method.as_deref(),
+            escaped_message.as_deref(),
+            q.service_name.as_deref(),
+            start,
+            end,
+            search_limit(q.limit),
+        )
+        .await
+    {
+        Ok((rows, hits)) => HttpResponse::Ok().json(json!({
+            "hits": hits,
+            "items": rows.iter().map(|r| json!({
+                "message_id": r.message_id, "stream_id": r.stream_id,
+                "http_message_id": r.http_message_id, "timestamp": r.timestamp,
+                "is_request": r.is_request, "grpc_service": r.grpc_service,
+                "method": r.method,
+            })).collect::<Vec<_>>(),
+            "truncated": hits > rows.len() as i64,
+            "took_ms": started.elapsed().as_millis() as i64,
+        })),
+        Err(e) => crate::api::sqlx_error_response(&e),
+    }
+}
+
+async fn mcp_guard(pool: &sqlx::PgPool, req: &HttpRequest) -> Result<(), HttpResponse> {
+    crate::api::soc::bearer::require_service_token(
+        pool,
+        req,
+        crate::api::soc::settings::MCP_SERVICE_TOKEN,
+        Some("mcp_service_last_seen"),
+    )
+    .await
+}
+
 #[utoipa::path(
     get,
     path = "/api/http/search",
-    params(HeaderSearchQuery),
+    params(HttpSearchQuery),
     responses(
-        (status = 200, description = "Streams matching header criteria"),
-        (status = 400, description = "Invalid match_mode"),
+        (status = 200, description = "HTTP messages matching header or path"),
+        (status = 400, description = "header or path missing, or the window is wider than five minutes"),
         (status = 401, description = "Unauthorized")
     ),
     tag = "l7"
 )]
 #[get("/http/search")]
-async fn search_by_header(
+async fn search_http(
     _identity: Identity,
     l7_service: web::Data<L7Service>,
-    query: web::Query<HeaderSearchQuery>,
+    query: web::Query<HttpSearchQuery>,
 ) -> impl Responder {
-    let limit = query.limit.min(500);
-    let match_mode = match HeaderMatchMode::parse(query.match_mode.as_deref()) {
-        Ok(mode) => mode,
-        Err(msg) => return HttpResponse::BadRequest().json(serde_json::json!({"error": msg})),
-    };
-    match l7_service
-        .search_by_header(
-            &query.name,
-            query.value.as_deref(),
-            limit,
-            query.service_id,
-            query.agent_id.as_deref(),
-            match_mode,
-        )
-        .await
-    {
-        Ok((stream_ids, total)) => {
-            HttpResponse::Ok().json(HeaderSearchResult { stream_ids, total })
-        }
-        Err(e) => crate::api::sqlx_error_response(&e),
+    http_search_answer(l7_service.get_ref(), query.into_inner()).await
+}
+
+/// Service-credential twin of /http/search for red-eye-mcp.
+#[get("/mcp/http-search")]
+async fn mcp_search_http(
+    pool: web::Data<sqlx::PgPool>,
+    l7_service: web::Data<L7Service>,
+    query: web::Query<HttpSearchQuery>,
+    req: HttpRequest,
+) -> impl Responder {
+    if let Err(r) = mcp_guard(pool.get_ref(), &req).await {
+        return r;
     }
+    http_search_answer(l7_service.get_ref(), query.into_inner()).await
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/grpc/search",
+    params(GrpcSearchQuery),
+    responses(
+        (status = 200, description = "gRPC messages matching method or body"),
+        (status = 400, description = "method or message missing, or the window is wider than five minutes"),
+        (status = 401, description = "Unauthorized")
+    ),
+    tag = "l7"
+)]
+#[get("/grpc/search")]
+async fn search_grpc(
+    _identity: Identity,
+    l7_service: web::Data<L7Service>,
+    query: web::Query<GrpcSearchQuery>,
+) -> impl Responder {
+    grpc_search_answer(l7_service.get_ref(), query.into_inner()).await
+}
+
+/// Service-credential twin of /grpc/search for red-eye-mcp.
+#[get("/mcp/grpc-search")]
+async fn mcp_search_grpc(
+    pool: web::Data<sqlx::PgPool>,
+    l7_service: web::Data<L7Service>,
+    query: web::Query<GrpcSearchQuery>,
+    req: HttpRequest,
+) -> impl Responder {
+    if let Err(r) = mcp_guard(pool.get_ref(), &req).await {
+        return r;
+    }
+    grpc_search_answer(l7_service.get_ref(), query.into_inner()).await
 }
 
 /// Search by multiple headers (AND logic)

@@ -1,6 +1,6 @@
 use sqlx::{Error, PgPool};
 
-use super::l7_dto::{HeaderMatchMode, HttpMessage};
+use super::l7_dto::{GrpcMessageHit, HeaderMatchMode, HttpMessage, HttpMessageHit};
 
 pub struct L7Repository {
     pgpool: PgPool,
@@ -199,6 +199,127 @@ impl L7Repository {
         query.fetch_all(&self.pgpool).await
     }
 
+    /// Message-level HTTP search for the bounded route family: header
+    /// presence (ascii case-insensitive) or path substring, one monitored
+    /// service by name, a bounded window, newest first. Parameters bind in
+    /// the fixed order window, header, path, service, limit.
+    pub async fn search_http_messages(
+        &self,
+        header: Option<&str>,
+        path: Option<&str>,
+        service_name: Option<&str>,
+        start: i64,
+        end: i64,
+        limit: i64,
+    ) -> Result<(Vec<HttpMessageHit>, i64), Error> {
+        let mut sql = String::from(
+            r#"
+            SELECT m.id AS message_id, m.stream_id, m.packet_id, m.timestamp, m.is_request,
+                   m.method, m.path, m.status_code, COUNT(*) OVER() AS hits
+            FROM http_message m
+            JOIN stream s ON s.id = m.stream_id
+            JOIN service sv ON sv.id = s.service_id
+            WHERE m.timestamp >= $1 AND m.timestamp <= $2
+            "#,
+        );
+        let mut n = 3;
+        for (cond, present) in [
+            (
+                " AND EXISTS (SELECT 1 FROM header_set hs \
+                 WHERE hs.id = m.header_set_id AND EXISTS (\
+                 SELECT 1 FROM jsonb_each_text(hs.headers) e \
+                 WHERE lower(e.key) = lower({n})))",
+                header.is_some(),
+            ),
+            (" AND m.path ILIKE {n}", path.is_some()),
+            (" AND sv.name = {n}::text", service_name.is_some()),
+        ] {
+            if present {
+                sql.push_str(&cond.replace("{n}", &format!("${}", n)));
+                n += 1;
+            }
+        }
+        sql.push_str(&format!(
+            " ORDER BY m.timestamp DESC, m.id DESC LIMIT ${}",
+            n
+        ));
+
+        let mut query = sqlx::query_as::<_, HttpMessageHit>(&sql)
+            .bind(start)
+            .bind(end);
+        if let Some(v) = header {
+            query = query.bind(v);
+        }
+        if let Some(v) = path {
+            query = query.bind(v);
+        }
+        if let Some(v) = service_name {
+            query = query.bind(v);
+        }
+        let rows = query.bind(limit).fetch_all(&self.pgpool).await?;
+        let hits = rows.first().map(|r| r.hits).unwrap_or(0);
+        Ok((rows, hits))
+    }
+
+    /// The gRPC twin: method-name substring or a substring over the
+    /// decoded body JSON, same window and service scoping.
+    pub async fn search_grpc_messages(
+        &self,
+        method: Option<&str>,
+        message: Option<&str>,
+        service_name: Option<&str>,
+        start: i64,
+        end: i64,
+        limit: i64,
+    ) -> Result<(Vec<GrpcMessageHit>, i64), Error> {
+        let mut sql = String::from(
+            r#"
+            SELECT g.id AS message_id, g.stream_id, g.http_message_id, g.timestamp,
+                   g.is_request, g.service_name AS grpc_service, g.method_name AS method,
+                   COUNT(*) OVER() AS hits
+            FROM grpc_message g
+            JOIN stream s ON s.id = g.stream_id
+            JOIN service sv ON sv.id = s.service_id
+            WHERE g.timestamp >= $1 AND g.timestamp <= $2
+            "#,
+        );
+        let mut n = 3;
+        for (cond, present) in [
+            (" AND g.method_name ILIKE {n}", method.is_some()),
+            (
+                " AND EXISTS (SELECT 1 FROM grpc_body_set b \
+                 WHERE b.id = g.body_set_id AND b.decoded_json ILIKE {n})",
+                message.is_some(),
+            ),
+            (" AND sv.name = {n}::text", service_name.is_some()),
+        ] {
+            if present {
+                sql.push_str(&cond.replace("{n}", &format!("${}", n)));
+                n += 1;
+            }
+        }
+        sql.push_str(&format!(
+            " ORDER BY g.timestamp DESC, g.id DESC LIMIT ${}",
+            n
+        ));
+
+        let mut query = sqlx::query_as::<_, GrpcMessageHit>(&sql)
+            .bind(start)
+            .bind(end);
+        if let Some(v) = method {
+            query = query.bind(v);
+        }
+        if let Some(v) = message {
+            query = query.bind(v);
+        }
+        if let Some(v) = service_name {
+            query = query.bind(v);
+        }
+        let rows = query.bind(limit).fetch_all(&self.pgpool).await?;
+        let hits = rows.first().map(|r| r.hits).unwrap_or(0);
+        Ok((rows, hits))
+    }
+
     /// Search streams by IP address
     pub async fn search_streams_by_ip(&self, ip: &str, limit: i64) -> Result<Vec<i64>, Error> {
         sqlx::query_scalar::<_, i64>(
@@ -280,55 +401,6 @@ impl L7Repository {
         }
 
         Ok(result.unwrap_or_default())
-    }
-
-    /// Stream count for a header search; case-insensitive name matching
-    /// and live+saved union, mirroring search_streams_by_header.
-    pub async fn count_header_matches(
-        &self,
-        name: &str,
-        value: Option<&str>,
-    ) -> Result<i64, Error> {
-        if let Some(val) = value {
-            sqlx::query_scalar::<_, i64>(
-                r#"
-                SELECT COUNT(DISTINCT m.stream_id)
-                FROM (
-                    SELECT stream_id, header_set_id FROM http_message
-                    UNION
-                    SELECT stream_id, header_set_id FROM saved_http_message
-                ) m
-                JOIN header_set hs ON hs.id = m.header_set_id
-                WHERE EXISTS (
-                    SELECT 1 FROM jsonb_each_text(hs.headers) e
-                    WHERE lower(e.key) = lower($1) AND e.value = $2
-                )
-                "#,
-            )
-            .bind(name)
-            .bind(val)
-            .fetch_one(&self.pgpool)
-            .await
-        } else {
-            sqlx::query_scalar::<_, i64>(
-                r#"
-                SELECT COUNT(DISTINCT m.stream_id)
-                FROM (
-                    SELECT stream_id, header_set_id FROM http_message
-                    UNION
-                    SELECT stream_id, header_set_id FROM saved_http_message
-                ) m
-                JOIN header_set hs ON hs.id = m.header_set_id
-                WHERE EXISTS (
-                    SELECT 1 FROM jsonb_each_text(hs.headers) e
-                    WHERE lower(e.key) = lower($1)
-                )
-                "#,
-            )
-            .bind(name)
-            .fetch_one(&self.pgpool)
-            .await
-        }
     }
 
     // gRPC
