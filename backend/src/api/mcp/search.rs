@@ -73,7 +73,8 @@ pub(crate) fn escape_like(p: &str) -> String {
 }
 
 /// A missing bound is derived so the window never exceeds the cap; only
-/// an explicitly wide window is rejected.
+/// an explicitly wide window is rejected. Bounds are wire-unit
+/// milliseconds; callers divide them by 1000 before binding.
 pub(crate) fn resolve_window(
     start_time: Option<i64>,
     end_time: Option<i64>,
@@ -119,13 +120,14 @@ async fn search(pool: &PgPool, q: SearchQuery) -> HttpResponse {
     // cut in SQL, so a whole payload never leaves the database.
     let mut sql = format!(
         r#"
-        SELECT page.id, page.stream_id, page.service_id, page.service_name, page.timestamp,
+        SELECT page.id, page.stream_id, page.service_id, page.service_name, page.timestamp_ms,
                substring(page.payload_text FROM GREATEST(page.pos - {ctx}, 1)
                          FOR page.pos + char_length($2) + {ctx}
                              - GREATEST(page.pos - {ctx}, 1)) AS snippet,
                page.hits
         FROM (
-            SELECT p.id, p.stream_id, sv.id AS service_id, sv.name AS service_name, p.timestamp,
+            SELECT p.id, p.stream_id, sv.id AS service_id, sv.name AS service_name,
+                   p.timestamp * 1000 AS timestamp_ms,
                    payload_ascii(p.packet_data) AS payload_text,
                    GREATEST(position(lower($2) IN lower(payload_ascii(p.packet_data))), 1) AS pos,
                    COUNT(*) OVER() AS hits
@@ -135,7 +137,7 @@ async fn search(pool: &PgPool, q: SearchQuery) -> HttpResponse {
             WHERE payload_ascii(p.packet_data) ILIKE $1 ESCAPE '\'
               AND (p.timestamp, p.id) < ($3, $4)
               AND p.timestamp >= $5
-              AND p.timestamp <= $6
+              AND p.timestamp < $6
         "#,
         ctx = SNIPPET_CONTEXT
     );
@@ -163,13 +165,16 @@ async fn search(pool: &PgPool, q: SearchQuery) -> HttpResponse {
     if let Err(e) = sqlx::query(STATEMENT_TIMEOUT_SQL).execute(&mut *tx).await {
         return crate::api::sqlx_error_response(&e);
     }
+    // The wire bounds and cursor are milliseconds; packets.timestamp is
+    // epoch seconds, so they are divided before the keyset and window
+    // compare in the column's unit.
     let mut query = sqlx::query_as::<_, (i64, i64, i64, String, i64, String, i64)>(&sql)
         .bind(escape_like(pattern))
         .bind(pattern)
-        .bind(q.cursor_time.unwrap_or(i64::MAX))
+        .bind(q.cursor_time.map_or(i64::MAX, |t| t / 1000))
         .bind(q.cursor_id.unwrap_or(i64::MAX))
-        .bind(start)
-        .bind(end);
+        .bind(start / 1000)
+        .bind(end / 1000);
     if let Some(v) = q.service_id {
         query = query.bind(v);
     }
@@ -232,6 +237,14 @@ mod tests {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
+
+    // The unit the analyzer stores: packets.timestamp is epoch seconds.
+    fn now_secs() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
             .unwrap_or(0)
     }
 
@@ -401,18 +414,19 @@ mod tests {
         let pool = scratch_pool().await;
         store_service_token(&pool).await;
         let (service_id, stream_id) = seed_service_and_stream(&pool, "bin").await;
-        let now = now_ms();
+        // Seeded in seconds, as the analyzer writes packets.timestamp.
+        let now = now_secs();
         let ascii_id = insert_packet(
             &pool,
             stream_id,
-            now,
+            now - 2,
             b"GET /index.html HTTP/1.1\r\nHost: search-svc-bin\r\n",
         )
         .await;
         let mut binary = vec![0xffu8, 0x00, 0x13];
         binary.extend_from_slice(b"FLAG_hidden_in_bin");
         binary.extend_from_slice(&[0xfe, 0x7f, 0x01]);
-        let binary_id = insert_packet(&pool, stream_id, now - 1000, &binary).await;
+        let binary_id = insert_packet(&pool, stream_id, now - 1, &binary).await;
 
         let app = test_app!(&pool);
         let get = |uri: &str| {
@@ -450,7 +464,7 @@ mod tests {
         assert_eq!(item["stream_id"], stream_id);
         assert_eq!(item["service_id"], service_id);
         assert_eq!(item["service_name"], "search-svc-bin");
-        assert_eq!(item["timestamp"], now - 1000);
+        assert_eq!(item["timestamp"], (now - 1) * 1000);
 
         let resp = actix_web::test::call_service(
             &app,
@@ -515,9 +529,9 @@ mod tests {
         let pool = scratch_pool().await;
         store_service_token(&pool).await;
         let (_, stream_id) = seed_service_and_stream(&pool, "case").await;
-        let now = now_ms();
-        let literal_id = insert_packet(&pool, stream_id, now, b"prefix %SOME_50% suffix").await;
-        let upper_id = insert_packet(&pool, stream_id, now - 1000, b"keep this flag quiet").await;
+        let now = now_secs();
+        let literal_id = insert_packet(&pool, stream_id, now - 2, b"prefix %SOME_50% suffix").await;
+        let upper_id = insert_packet(&pool, stream_id, now - 1, b"keep this flag quiet").await;
 
         let app = test_app!(&pool);
         let get = |uri: &str| {
@@ -665,17 +679,52 @@ mod tests {
         }
     }
 
+    // Production stores packets.timestamp in seconds; the default window
+    // must catch a row a minute old and miss one ten minutes old.
+    #[actix_web::test]
+    #[ignore = "needs a scratch Postgres initialized from database/init (MCP_TEST_DATABASE_URL)"]
+    async fn search_window_matches_production_seconds() {
+        let pool = scratch_pool().await;
+        store_service_token(&pool).await;
+        let (_, stream_id) = seed_service_and_stream(&pool, "window").await;
+        let now = now_secs();
+        let recent = insert_packet(&pool, stream_id, now - 60, b"wind0wneedle fresh row").await;
+        insert_packet(&pool, stream_id, now - 600, b"wind0wneedle stale row").await;
+
+        let app = test_app!(&pool);
+        let resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri(&format!("/api/mcp/search?q={}", enc("wind0wneedle")))
+                .insert_header(("Authorization", "Bearer live-test-service-token"))
+                .to_request(),
+        )
+        .await;
+        let status = resp.status();
+        let body: serde_json::Value = actix_web::test::read_body_json(resp).await;
+        assert_eq!(status, 200, "{}", body["error"]);
+        assert_eq!(
+            body["hits"],
+            json!(1),
+            "the default five-minute window holds only the fresh row: {}",
+            body
+        );
+        let items = body["items"].as_array().expect("items is an array");
+        assert_eq!(items.len(), 1, "only the fresh row is returned");
+        assert_eq!(items[0]["packet_id"], recent);
+        assert_eq!(items[0]["timestamp"], (now - 60) * 1000);
+    }
+
     #[actix_web::test]
     #[ignore = "needs a scratch Postgres initialized from database/init (MCP_TEST_DATABASE_URL)"]
     async fn search_pages_by_cursor() {
         let pool = scratch_pool().await;
         store_service_token(&pool).await;
         let (_, stream_id) = seed_service_and_stream(&pool, "cursor").await;
-        let now = now_ms();
+        let now = now_secs();
         let mut inserted = Vec::new();
         for i in 0..6 {
-            let id =
-                insert_packet(&pool, stream_id, now + i * 1000, b"curs0rneedle page item").await;
+            let id = insert_packet(&pool, stream_id, now + i, b"curs0rneedle page item").await;
             inserted.push(id);
         }
 
@@ -688,8 +737,8 @@ mod tests {
         };
         let base = format!(
             "/api/mcp/search?q=curs0rneedle&start_time={}&end_time={}",
-            now - 1_000,
-            now + 6_000
+            (now - 1) * 1000,
+            (now + 6) * 1000
         );
 
         let mut seen = Vec::new();
@@ -756,7 +805,7 @@ mod tests {
     async fn search_uses_the_index_with_seqscan_forced_off() {
         let pool = scratch_pool().await;
         let (_, stream_id) = seed_service_and_stream(&pool, "explain").await;
-        let now = now_ms();
+        let now = now_secs();
         sqlx::query(
             r#"
             INSERT INTO packets (timestamp, timestamp_microseconds, direction, stream_id, packet_data)

@@ -202,7 +202,9 @@ impl L7Repository {
     /// Message-level HTTP search for the bounded route family: header
     /// presence (ascii case-insensitive) or path substring, one monitored
     /// service by name, a bounded window, newest first. Parameters bind in
-    /// the fixed order window, header, path, service, limit.
+    /// the fixed order window, header, path, service, limit. The window
+    /// is wire-unit milliseconds, bound in the column's epoch seconds;
+    /// the answer's timestamp is milliseconds again.
     pub async fn search_http_messages(
         &self,
         header: Option<&str>,
@@ -214,12 +216,12 @@ impl L7Repository {
     ) -> Result<(Vec<HttpMessageHit>, i64), Error> {
         let mut sql = String::from(
             r#"
-            SELECT m.id AS message_id, m.stream_id, m.packet_id, m.timestamp, m.is_request,
-                   m.method, m.path, m.status_code, COUNT(*) OVER() AS hits
+            SELECT m.id AS message_id, m.stream_id, m.packet_id, m.timestamp * 1000 AS timestamp,
+                   m.is_request, m.method, m.path, m.status_code, COUNT(*) OVER() AS hits
             FROM http_message m
             JOIN stream s ON s.id = m.stream_id
             JOIN service sv ON sv.id = s.service_id
-            WHERE m.timestamp >= $1 AND m.timestamp <= $2
+            WHERE m.timestamp >= $1 AND m.timestamp < $2
             "#,
         );
         let mut n = 3;
@@ -245,8 +247,8 @@ impl L7Repository {
         ));
 
         let mut query = sqlx::query_as::<_, HttpMessageHit>(&sql)
-            .bind(start)
-            .bind(end);
+            .bind(start / 1000)
+            .bind(end / 1000);
         if let Some(v) = header {
             query = query.bind(v);
         }
@@ -262,7 +264,8 @@ impl L7Repository {
     }
 
     /// The gRPC twin: method-name substring or a substring over the
-    /// decoded body JSON, same window and service scoping.
+    /// decoded body JSON, same window and service scoping, same units
+    /// as the HTTP search.
     pub async fn search_grpc_messages(
         &self,
         method: Option<&str>,
@@ -274,13 +277,14 @@ impl L7Repository {
     ) -> Result<(Vec<GrpcMessageHit>, i64), Error> {
         let mut sql = String::from(
             r#"
-            SELECT g.id AS message_id, g.stream_id, g.http_message_id, g.timestamp,
+            SELECT g.id AS message_id, g.stream_id, g.http_message_id,
+                   g.timestamp * 1000 AS timestamp,
                    g.is_request, g.service_name AS grpc_service, g.method_name AS method,
                    COUNT(*) OVER() AS hits
             FROM grpc_message g
             JOIN stream s ON s.id = g.stream_id
             JOIN service sv ON sv.id = s.service_id
-            WHERE g.timestamp >= $1 AND g.timestamp <= $2
+            WHERE g.timestamp >= $1 AND g.timestamp < $2
             "#,
         );
         let mut n = 3;
@@ -304,8 +308,8 @@ impl L7Repository {
         ));
 
         let mut query = sqlx::query_as::<_, GrpcMessageHit>(&sql)
-            .bind(start)
-            .bind(end);
+            .bind(start / 1000)
+            .bind(end / 1000);
         if let Some(v) = method {
             query = query.bind(v);
         }
