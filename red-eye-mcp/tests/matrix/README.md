@@ -37,6 +37,63 @@ in this directory stores one.
 - web session: `--cookie-file` is a curl cookie jar
   (`curl -c cookies.txt` after an operator login), for B4
 
+## Issuing a caller token
+
+A caller token is a row in the `mcp_token` table (`database/init/13_soc_mcp.sql`).
+The MCP endpoint itself never checks a local table: the transport middleware
+(`middleware` in `red-eye-mcp/src/auth.rs`) forwards every presented bearer to
+`BackendClient::authorize` (`red-eye-mcp/src/backend.rs`), which POSTs it to
+the backend route `POST /api/mcp/tokens/authz`. That route (`authz` in
+`backend/src/api/mcp/tokens.rs`) is guarded by the MCP service credential
+(`bearer::require_service_token` against the `mcp_service_token` setting),
+looks up the SHA-256 hash of the presented value in `mcp_token`, and answers
+401 for unknown, expired and revoked tokens alike.
+
+Procedure, as of v0.3.9:
+
+1. Open a web session: `POST /api/login` with body
+   `{"password": "<the web login password>"}` (`login` in
+   `backend/src/api/auth.rs`; the session identity is the "player" web
+   login, there is no separate admin role). Keep the cookie jar: every
+   token management handler (`list_tokens`, `create_token`, `revoke_token`,
+   `set_capability` in `backend/src/api/mcp/tokens.rs`) extracts `Identity`,
+   and `IdentityMiddleware` (`backend/src/lib.rs`) rejects anonymous calls.
+2. Create the token: `POST /api/mcp/tokens` with body
+   `{"name": "...", "capability": "read_only"|"full_control",
+   "expires_in_secs": <seconds>}` (`create_token`). The answer is 201 with
+   the plaintext `token`, shown once; only its SHA-256 hash is stored.
+3. Revoke when done: `DELETE /api/mcp/tokens/{id}` (`revoke_token`, a soft
+   revoke that sets `revoked_at`). `GET /api/mcp/tokens` lists tokens;
+   `PUT /api/mcp/tokens/{id}/capability` (`set_capability`) changes the
+   scope later.
+
+Scopes are `read_only` and `full_control` (a CHECK constraint on the
+`mcp_token.capability` column). `full_control` additionally requires the
+backend setting `mcp_service_capability=full_control`, otherwise `create_token`
+answers 409. TTL: `expires_in_secs` is optional; absent means the token never
+expires; the cap is 365 days (`MAX_EXPIRY_SECS`), and a non-positive or
+over-cap value is silently ignored, which also yields a never-expiring token.
+At most 100 tokens may exist (`MAX_TOKENS`).
+
+The `soc/mcp-service-token` is not a caller token:
+`POST /api/soc/mcp-service-token/generate[?rotate=true]`
+(`generate_mcp_service_token` in `backend/src/api/soc/api.rs`) mints the
+bearer between the red-eye-mcp service and the backend - the service sends it
+on every backend call (`red-eye-mcp/src/backend.rs`) and `/api/mcp/tokens/authz`
+requires it. Its hash lives in `app_settings`, not in `mcp_token`, so presenting
+it as a caller token matches no row and every MCP call ends in 401.
+
+Example (no real credential in any of these lines):
+
+    curl -c cookies.txt -X POST https://analyzer.example/api/login \
+         -H 'Content-Type: application/json' \
+         -d '{"password": "<the web login password>"}'
+    curl -b cookies.txt -X POST https://analyzer.example/api/mcp/tokens \
+         -H 'Content-Type: application/json' \
+         -d '{"name": "matrix-run", "capability": "read_only", "expires_in_secs": 86400}'
+    # 201 {"id": 42, "token": "<plaintext, shown once>", "capability": "read_only", ...}
+    curl -b cookies.txt -X DELETE https://analyzer.example/api/mcp/tokens/42
+
 ## Arguments
 
 | Flag | Meaning |
