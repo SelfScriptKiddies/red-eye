@@ -48,6 +48,13 @@
     letter-spacing: 0.5px;
 }
 
+.stat-sub {
+    font-size: 10px;
+    color: var(--re-text-muted);
+    margin-top: 2px;
+    letter-spacing: 0.5px;
+}
+
 /* Dashboard Columns */
 .dashboard-columns {
     display: flex;

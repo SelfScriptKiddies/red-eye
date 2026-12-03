@@ -72,11 +72,14 @@ export function MainPage() {
         select: (d) => Array.isArray(d) ? d : [],
     });
 
-    const { data: packetsPerMin = null } = useQuery({
+    const { data: statsRate = null } = useQuery({
         queryKey: ['statsRate'],
-        queryFn: ({ signal }) => apiFetch<{ packets_per_minute: number }>('/api/stats/rate', signal),
+        queryFn: ({ signal }) =>
+            apiFetch<{ packets_per_minute: number; payload_packets_per_minute: number }>(
+                '/api/stats/rate',
+                signal,
+            ),
         refetchInterval: STATS_INTERVAL_MS,
-        select: (d) => d?.packets_per_minute ?? null,
     });
 
     const onlineAgents = agents.filter(a => a.online);
@@ -144,9 +147,12 @@ export function MainPage() {
                 </div>
                 <div className="stat-card">
                     <div className="stat-value">
-                        {packetsPerMin !== null ? packetsPerMin : '—'}
+                        {statsRate?.payload_packets_per_minute ?? '—'}
                     </div>
-                    <div className="stat-label">Пакеты/мин</div>
+                    <div className="stat-label">Пакеты с данными/мин</div>
+                    <div className="stat-sub">
+                        tcp/ip-пакетов/мин: {statsRate?.packets_per_minute ?? '—'}
+                    </div>
                 </div>
             </div>
 
