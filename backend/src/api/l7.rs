@@ -96,8 +96,8 @@ async fn get_http_headers(
     }
 }
 
-/// One of header/path is required; the window and limit match the
-/// bounded search contract of /api/mcp/search.
+/// One of header/path/status/status_class is required; the window and
+/// limit match the bounded search contract of /api/mcp/search.
 #[derive(Debug, Deserialize, utoipa::ToSchema, utoipa::IntoParams)]
 pub struct HttpSearchQuery {
     /// Header name whose presence selects the message, ascii
@@ -107,6 +107,12 @@ pub struct HttpSearchQuery {
     /// Path substring, case-insensitive.
     #[serde(default)]
     pub path: Option<String>,
+    /// Exact status code, 100..=599.
+    #[serde(default)]
+    pub status: Option<i16>,
+    /// Status class 1xx..5xx (2xx selects 200..299).
+    #[serde(default)]
+    pub status_class: Option<String>,
     /// Exact monitored service name.
     #[serde(default)]
     pub service_name: Option<String>,
@@ -146,15 +152,39 @@ fn search_limit(limit: Option<i64>) -> i64 {
     limit.unwrap_or(SEARCH_DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
 }
 
+/// "2xx" selects status codes 200..299; only 1xx..5xx parse.
+fn parse_status_class(raw: &str) -> Option<i16> {
+    let bytes = raw.as_bytes();
+    if raw.len() == 3 && (b'1'..=b'5').contains(&bytes[0]) && &raw[1..] == "xx" {
+        Some((bytes[0] - b'0') as i16)
+    } else {
+        None
+    }
+}
+
 async fn http_search_answer(l7_service: &L7Service, q: HttpSearchQuery) -> HttpResponse {
     let started = std::time::Instant::now();
-    let (header, path) = match (trimmed(&q.header), trimmed(&q.path)) {
-        (None, None) => {
-            return HttpResponse::BadRequest()
-                .json(json!({"error": "one of 'header' or 'path' is required"}));
-        }
-        (header, path) => (header, path),
+    let header = trimmed(&q.header);
+    let path = trimmed(&q.path);
+    if let Some(code) = q.status.filter(|s| !(100..=599).contains(s)) {
+        return HttpResponse::BadRequest()
+            .json(json!({"error": format!("status must be between 100 and 599, got {}", code)}));
+    }
+    let status_class = match q.status_class.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => match parse_status_class(raw) {
+            Some(digit) => Some(digit),
+            None => {
+                return HttpResponse::BadRequest()
+                    .json(json!({"error": "status_class must be one of 1xx, 2xx, 3xx, 4xx, 5xx"}));
+            }
+        },
     };
+    if header.is_none() && path.is_none() && q.status.is_none() && status_class.is_none() {
+        return HttpResponse::BadRequest().json(
+            json!({"error": "one of 'header', 'path', 'status' or 'status_class' is required"}),
+        );
+    }
     let (start, end) = match crate::api::mcp::search::resolve_window(q.start_time, q.end_time) {
         Ok(v) => v,
         Err(r) => return r,
@@ -164,6 +194,8 @@ async fn http_search_answer(l7_service: &L7Service, q: HttpSearchQuery) -> HttpR
         .search_http_messages(
             header,
             escaped_path.as_deref(),
+            q.status,
+            status_class,
             q.service_name.as_deref(),
             start,
             end,
@@ -173,12 +205,21 @@ async fn http_search_answer(l7_service: &L7Service, q: HttpSearchQuery) -> HttpR
     {
         Ok((rows, hits)) => HttpResponse::Ok().json(json!({
             "hits": hits,
-            "items": rows.iter().map(|r| json!({
-                "message_id": r.message_id, "stream_id": r.stream_id,
-                "packet_id": r.packet_id, "timestamp": r.timestamp,
-                "is_request": r.is_request, "method": r.method,
-                "path": r.path, "status_code": r.status_code,
-            })).collect::<Vec<_>>(),
+            "items": rows.iter().map(|r| {
+                let mut item = json!({
+                    "message_id": r.message_id, "stream_id": r.stream_id,
+                    "packet_id": r.packet_id, "timestamp": r.timestamp,
+                    "is_request": r.is_request, "method": r.method,
+                    "path": r.path, "status_code": r.status_code,
+                    "direction": r.direction,
+                });
+                if let Some(dir) = &r.direction
+                    && let Some(label) = crate::api::mcp::resources::direction_label(dir)
+                {
+                    item["direction_label"] = json!(label);
+                }
+                item
+            }).collect::<Vec<_>>(),
             "truncated": hits > rows.len() as i64,
             "took_ms": started.elapsed().as_millis() as i64,
         })),
@@ -242,8 +283,8 @@ async fn mcp_guard(pool: &sqlx::PgPool, req: &HttpRequest) -> Result<(), HttpRes
     path = "/api/http/search",
     params(HttpSearchQuery),
     responses(
-        (status = 200, description = "HTTP messages matching header or path"),
-        (status = 400, description = "header or path missing, or the window is wider than five minutes"),
+        (status = 200, description = "HTTP messages matching header, path, status or status class"),
+        (status = 400, description = "no filter given, an invalid status filter, or the window is wider than five minutes"),
         (status = 401, description = "Unauthorized")
     ),
     tag = "l7"
@@ -430,6 +471,16 @@ mod tests {
             .unwrap_or(0)
     }
 
+    #[test]
+    fn status_class_parses_the_five_classes_only() {
+        for (raw, digit) in [("1xx", 1), ("2xx", 2), ("3xx", 3), ("4xx", 4), ("5xx", 5)] {
+            assert_eq!(parse_status_class(raw), Some(digit), "{}", raw);
+        }
+        for raw in ["", "2x", "200", "6xx", "0xx", "axx", "2XX"] {
+            assert_eq!(parse_status_class(raw), None, "{}", raw);
+        }
+    }
+
     async fn scratch_pool() -> PgPool {
         let url = std::env::var("MCP_TEST_DATABASE_URL").expect("MCP_TEST_DATABASE_URL is not set");
         sqlx::postgres::PgPoolOptions::new()
@@ -455,7 +506,15 @@ mod tests {
         let service = format!("l7-svc-{}", suffix);
         let hash = dedup_hash(suffix);
         // A re-run starts with the previous run's rows still present;
-        // l7 rows carry no FK to stream, so they go explicitly.
+        // l7 rows and packets carry no FK to stream, so they go explicitly.
+        sqlx::query(
+            "DELETE FROM packets WHERE stream_id IN \
+             (SELECT id FROM stream WHERE agent_id = $1)",
+        )
+        .bind(&agent)
+        .execute(pool)
+        .await
+        .unwrap();
         sqlx::query(
             "DELETE FROM grpc_message WHERE stream_id IN \
              (SELECT id FROM stream WHERE agent_id = $1)",
@@ -661,6 +720,20 @@ mod tests {
         let fresh =
             insert_http_message(&pool, stream_id, now - 60, "/needle/fresh", header_set).await;
         insert_http_message(&pool, stream_id, now - 900, "/needle/stale", header_set).await;
+        // The helper writes packet_id = stream_id; a matching packets row
+        // makes the wire direction resolvable through the PK join.
+        sqlx::query(
+            r#"
+            INSERT INTO packets (id, timestamp, timestamp_microseconds, direction, stream_id, packet_data)
+            VALUES ($1, $2, $2, 'dest', $3, 'HTTP/1.1 200 OK')
+            "#,
+        )
+        .bind(stream_id)
+        .bind(now - 60)
+        .bind(stream_id)
+        .execute(&pool)
+        .await
+        .unwrap();
 
         let app = test_app!(&pool);
         let cookie = login_cookie!(&app);
@@ -705,6 +778,96 @@ mod tests {
         let body: serde_json::Value = actix_web::test::read_body_json(resp).await;
         assert_eq!(status, 200, "mcp header search: {}", body["error"]);
         assert_eq!(body["hits"], json!(1), "the header matches in the window");
+
+        // Status filters: the seeded rows carry status_code 200.
+        let resp = actix_web::test::call_service(
+            &app,
+            mcp_get(&format!(
+                "/api/mcp/http-search?path=needle&status=200&service_name={}",
+                service
+            )),
+        )
+        .await;
+        let status = resp.status();
+        let body: serde_json::Value = actix_web::test::read_body_json(resp).await;
+        assert_eq!(status, 200, "mcp status search: {}", body["error"]);
+        assert_eq!(body["hits"], json!(1), "the exact status matches");
+        assert_eq!(body["items"][0]["status_code"], json!(200));
+
+        let resp = actix_web::test::call_service(
+            &app,
+            mcp_get(&format!(
+                "/api/mcp/http-search?status_class=2xx&service_name={}",
+                service
+            )),
+        )
+        .await;
+        let status = resp.status();
+        let body: serde_json::Value = actix_web::test::read_body_json(resp).await;
+        assert_eq!(status, 200, "mcp status_class search: {}", body["error"]);
+        assert_eq!(body["hits"], json!(1), "2xx matches the seeded rows");
+
+        for (label, uri) in [
+            (
+                "status miss",
+                format!("/api/mcp/http-search?status=404&service_name={}", service),
+            ),
+            (
+                "class miss",
+                format!(
+                    "/api/mcp/http-search?status_class=5xx&service_name={}",
+                    service
+                ),
+            ),
+            (
+                "no filter",
+                format!("/api/mcp/http-search?service_name={}", service),
+            ),
+            (
+                "bad class",
+                format!(
+                    "/api/mcp/http-search?status_class=6xx&service_name={}",
+                    service
+                ),
+            ),
+            (
+                "bad status",
+                format!("/api/mcp/http-search?status=42&service_name={}", service),
+            ),
+        ] {
+            let resp = actix_web::test::call_service(&app, mcp_get(&uri)).await;
+            let status = resp.status();
+            let body: serde_json::Value = actix_web::test::read_body_json(resp).await;
+            if label == "status miss" || label == "class miss" {
+                assert_eq!(status, 200, "{}: {}", label, body["error"]);
+                assert_eq!(body["hits"], json!(0), "{} must match nothing", label);
+            } else {
+                assert_eq!(status, 400, "{} must be rejected: {}", label, body["error"]);
+            }
+        }
+
+        let resp = actix_web::test::call_service(
+            &app,
+            mcp_get(&format!(
+                "/api/mcp/http-search?path=needle&service_name={}",
+                service
+            )),
+        )
+        .await;
+        let status = resp.status();
+        let body: serde_json::Value = actix_web::test::read_body_json(resp).await;
+        assert_eq!(status, 200, "direction pass-through: {}", body["error"]);
+        let fresh_item = body["items"]
+            .as_array()
+            .expect("items is an array")
+            .iter()
+            .find(|i| i["message_id"] == fresh)
+            .expect("the fresh hit is listed");
+        assert_eq!(
+            fresh_item["direction"], "dest",
+            "the wire direction rides on the packets join"
+        );
+        assert_eq!(fresh_item["direction_label"], "in");
 
         let resp = actix_web::test::call_service(
             &app,

@@ -124,13 +124,13 @@ async fn search(pool: &PgPool, q: SearchQuery) -> HttpResponse {
                substring(page.payload_text FROM GREATEST(page.pos - {ctx}, 1)
                          FOR page.pos + char_length($2) + {ctx}
                              - GREATEST(page.pos - {ctx}, 1)) AS snippet,
-               page.hits
+               page.hits, page.direction
         FROM (
             SELECT p.id, p.stream_id, sv.id AS service_id, sv.name AS service_name,
                    p.timestamp * 1000 AS timestamp_ms,
                    payload_ascii(p.packet_data) AS payload_text,
                    GREATEST(position(lower($2) IN lower(payload_ascii(p.packet_data))), 1) AS pos,
-                   COUNT(*) OVER() AS hits
+                   COUNT(*) OVER() AS hits, p.direction
             FROM packets p
             JOIN stream s ON s.id = p.stream_id
             JOIN service sv ON sv.id = s.service_id
@@ -168,7 +168,7 @@ async fn search(pool: &PgPool, q: SearchQuery) -> HttpResponse {
     // The wire bounds and cursor are milliseconds; packets.timestamp is
     // epoch seconds, so they are divided before the keyset and window
     // compare in the column's unit.
-    let mut query = sqlx::query_as::<_, (i64, i64, i64, String, i64, String, i64)>(&sql)
+    let mut query = sqlx::query_as::<_, (i64, i64, i64, String, i64, String, i64, String)>(&sql)
         .bind(escape_like(pattern))
         .bind(pattern)
         .bind(q.cursor_time.map_or(i64::MAX, |t| t / 1000))
@@ -187,10 +187,15 @@ async fn search(pool: &PgPool, q: SearchQuery) -> HttpResponse {
             let items = rows
                 .iter()
                 .map(|r| {
-                    json!({
+                    let mut item = json!({
                         "packet_id": r.0, "stream_id": r.1, "service_id": r.2,
                         "service_name": r.3, "timestamp": r.4, "snippet": r.5,
-                    })
+                        "direction": r.7,
+                    });
+                    if let Some(label) = crate::api::mcp::resources::direction_label(&r.7) {
+                        item["direction_label"] = json!(label);
+                    }
+                    item
                 })
                 .collect::<Vec<_>>();
             HttpResponse::Ok().json(json!({
@@ -311,14 +316,21 @@ mod tests {
         (service_id, stream_id)
     }
 
-    async fn insert_packet(pool: &PgPool, stream_id: i64, ts: i64, data: &[u8]) -> i64 {
+    async fn insert_packet(
+        pool: &PgPool,
+        stream_id: i64,
+        ts: i64,
+        direction: &str,
+        data: &[u8],
+    ) -> i64 {
         sqlx::query_scalar(
             r#"
             INSERT INTO packets (timestamp, timestamp_microseconds, direction, stream_id, packet_data)
-            VALUES ($1, $1, 'c2s', $2, $3) RETURNING id
+            VALUES ($1, $1, $2, $3, $4) RETURNING id
             "#,
         )
         .bind(ts)
+        .bind(direction)
         .bind(stream_id)
         .bind(data)
         .fetch_one(pool)
@@ -420,13 +432,14 @@ mod tests {
             &pool,
             stream_id,
             now - 2,
+            "orig",
             b"GET /index.html HTTP/1.1\r\nHost: search-svc-bin\r\n",
         )
         .await;
         let mut binary = vec![0xffu8, 0x00, 0x13];
         binary.extend_from_slice(b"FLAG_hidden_in_bin");
         binary.extend_from_slice(&[0xfe, 0x7f, 0x01]);
-        let binary_id = insert_packet(&pool, stream_id, now - 1, &binary).await;
+        let binary_id = insert_packet(&pool, stream_id, now - 1, "dest", &binary).await;
 
         let app = test_app!(&pool);
         let get = |uri: &str| {
@@ -465,6 +478,8 @@ mod tests {
         assert_eq!(item["service_id"], service_id);
         assert_eq!(item["service_name"], "search-svc-bin");
         assert_eq!(item["timestamp"], (now - 1) * 1000);
+        assert_eq!(item["direction"], "dest");
+        assert_eq!(item["direction_label"], "in");
 
         let resp = actix_web::test::call_service(
             &app,
@@ -481,6 +496,8 @@ mod tests {
             .find(|i| i["packet_id"] == ascii_id)
             .expect("the ascii packet is found")
             .clone();
+        assert_eq!(item["direction"], "orig");
+        assert_eq!(item["direction_label"], "out");
         assert!(
             item["snippet"]
                 .as_str()
@@ -530,8 +547,16 @@ mod tests {
         store_service_token(&pool).await;
         let (_, stream_id) = seed_service_and_stream(&pool, "case").await;
         let now = now_secs();
-        let literal_id = insert_packet(&pool, stream_id, now - 2, b"prefix %SOME_50% suffix").await;
-        let upper_id = insert_packet(&pool, stream_id, now - 1, b"keep this flag quiet").await;
+        let literal_id = insert_packet(
+            &pool,
+            stream_id,
+            now - 2,
+            "orig",
+            b"prefix %SOME_50% suffix",
+        )
+        .await;
+        let upper_id =
+            insert_packet(&pool, stream_id, now - 1, "orig", b"keep this flag quiet").await;
 
         let app = test_app!(&pool);
         let get = |uri: &str| {
@@ -688,8 +713,22 @@ mod tests {
         store_service_token(&pool).await;
         let (_, stream_id) = seed_service_and_stream(&pool, "window").await;
         let now = now_secs();
-        let recent = insert_packet(&pool, stream_id, now - 60, b"wind0wneedle fresh row").await;
-        insert_packet(&pool, stream_id, now - 600, b"wind0wneedle stale row").await;
+        let recent = insert_packet(
+            &pool,
+            stream_id,
+            now - 60,
+            "orig",
+            b"wind0wneedle fresh row",
+        )
+        .await;
+        insert_packet(
+            &pool,
+            stream_id,
+            now - 600,
+            "orig",
+            b"wind0wneedle stale row",
+        )
+        .await;
 
         let app = test_app!(&pool);
         let resp = actix_web::test::call_service(
@@ -724,7 +763,8 @@ mod tests {
         let now = now_secs();
         let mut inserted = Vec::new();
         for i in 0..6 {
-            let id = insert_packet(&pool, stream_id, now + i, b"curs0rneedle page item").await;
+            let id =
+                insert_packet(&pool, stream_id, now + i, "orig", b"curs0rneedle page item").await;
             inserted.push(id);
         }
 
@@ -809,7 +849,7 @@ mod tests {
         sqlx::query(
             r#"
             INSERT INTO packets (timestamp, timestamp_microseconds, direction, stream_id, packet_data)
-            SELECT $1 - (i % 1000), $1, 'c2s', $2,
+            SELECT $1 - (i % 1000), $1, 'orig', $2,
                    ('filler ' || md5(random()::text) || ' pad '
                     || CASE WHEN i = 12345 THEN ' zxexplainneedleqx ' ELSE ' filler' END
                     || ' tail')::bytea

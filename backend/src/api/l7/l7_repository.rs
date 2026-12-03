@@ -200,15 +200,22 @@ impl L7Repository {
     }
 
     /// Message-level HTTP search for the bounded route family: header
-    /// presence (ascii case-insensitive) or path substring, one monitored
-    /// service by name, a bounded window, newest first. Parameters bind in
-    /// the fixed order window, header, path, service, limit. The window
+    /// presence (ascii case-insensitive), path substring, exact status
+    /// code or status class, one monitored service by name, a bounded
+    /// window, newest first. Parameters bind in the fixed order window,
+    /// header, path, status, status_class, service, limit. The window
     /// is wire-unit milliseconds, bound in the column's epoch seconds;
-    /// the answer's timestamp is milliseconds again.
+    /// the answer's timestamp is milliseconds again. The analyzer writes
+    /// http_message.timestamp from the packet's capture second, so the
+    /// packets join on (id, timestamp) is a PK probe and yields the
+    /// wire direction.
+    #[allow(clippy::too_many_arguments)]
     pub async fn search_http_messages(
         &self,
         header: Option<&str>,
         path: Option<&str>,
+        status: Option<i16>,
+        status_class: Option<i16>,
         service_name: Option<&str>,
         start: i64,
         end: i64,
@@ -217,10 +224,12 @@ impl L7Repository {
         let mut sql = String::from(
             r#"
             SELECT m.id AS message_id, m.stream_id, m.packet_id, m.timestamp * 1000 AS timestamp,
-                   m.is_request, m.method, m.path, m.status_code, COUNT(*) OVER() AS hits
+                   m.is_request, m.method, m.path, m.status_code, p.direction,
+                   COUNT(*) OVER() AS hits
             FROM http_message m
             JOIN stream s ON s.id = m.stream_id
             JOIN service sv ON sv.id = s.service_id
+            LEFT JOIN packets p ON p.id = m.packet_id AND p.timestamp = m.timestamp
             WHERE m.timestamp >= $1 AND m.timestamp < $2
             "#,
         );
@@ -234,6 +243,11 @@ impl L7Repository {
                 header.is_some(),
             ),
             (" AND m.path ILIKE {n}", path.is_some()),
+            (" AND m.status_code = {n}::smallint", status.is_some()),
+            (
+                " AND m.status_code BETWEEN {n}::smallint * 100 AND {n}::smallint * 100 + 99",
+                status_class.is_some(),
+            ),
             (" AND sv.name = {n}::text", service_name.is_some()),
         ] {
             if present {
@@ -253,6 +267,12 @@ impl L7Repository {
             query = query.bind(v);
         }
         if let Some(v) = path {
+            query = query.bind(v);
+        }
+        if let Some(v) = status {
+            query = query.bind(v);
+        }
+        if let Some(v) = status_class {
             query = query.bind(v);
         }
         if let Some(v) = service_name {

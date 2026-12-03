@@ -77,7 +77,7 @@ pub fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "search_text",
-            description: "ASCII substring search over packet payloads, case-insensitive, 3 to 128 printable ascii characters. from_secs and to_secs are RELATIVE seconds back from now; the window is at most five minutes; limit 1..100, default 50. Every hit carries packet_id, stream_id, service_name, timestamp, a 60-character snippet and url. Start from an event or a search hit; page hits with cursor_time/cursor_id copied from the last row; never page streams.",
+            description: "ASCII substring search over packet payloads, case-insensitive, 3 to 128 printable ascii characters. from_secs and to_secs are RELATIVE seconds back from now; the window is at most five minutes; limit 1..100, default 50. Every hit carries packet_id, stream_id, service_name, timestamp, a 60-character snippet and url. direction is orig (out: leaving our machine) or dest (in: arriving at our machine). Start from an event or a search hit; page hits with cursor_time/cursor_id copied from the last row; never page streams.",
             class: ToolClass::ReadOnly,
             schema: json!({
                 "type": "object",
@@ -96,13 +96,15 @@ pub fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "search_http",
-            description: "Search parsed HTTP messages by a header name (the message must carry it; ascii case-insensitive) or by a path substring, case-insensitive; exactly one of header/path is required. from_secs and to_secs are RELATIVE seconds back from now; the window is at most five minutes; limit 1..100, default 50. Items carry message_id, stream_id, packet_id, method, path, status_code and url. Start from an event or a search hit; never page streams.",
+            description: "Search parsed HTTP messages by a header name (the message must carry it; ascii case-insensitive), by a path substring (case-insensitive), by an exact status code or by a status class; at least one of header, path, status, status_class is required. from_secs and to_secs are RELATIVE seconds back from now; the window is at most five minutes; limit 1..100, default 50. Items carry message_id, stream_id, packet_id, method, path, status_code and url. Start from an event or a search hit; never page streams.",
             class: ToolClass::ReadOnly,
             schema: json!({
                 "type": "object",
                 "properties": {
                     "header": {"type": "string", "maxLength": 255, "description": "header name whose presence selects the message"},
                     "path": {"type": "string", "maxLength": 2048, "description": "path substring, case-insensitive"},
+                    "status": {"type": "integer", "minimum": 100, "maximum": 599, "description": "exact HTTP status code, e.g. 200"},
+                    "status_class": {"type": "string", "enum": ["1xx", "2xx", "3xx", "4xx", "5xx"], "description": "status class, e.g. 2xx selects 200-299"},
                     "service_name": {"type": "string", "maxLength": 255, "description": "exact service name"},
                     "from_secs": {"type": "integer", "description": "RELATIVE seconds back from now; the window is at most five minutes"},
                     "to_secs": {"type": "integer", "description": "RELATIVE seconds back from now"},
@@ -134,7 +136,7 @@ pub fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "get_stream_summary",
-            description: "Tuple, service, agent, counts, tags, favorite, segment metadata plus latest JEV verdict and triage state for one stream. No payloads.",
+            description: "Tuple, service, agent, counts, tags, favorite and segment metadata (segment_index, segment_count, next_segment_id, prev_segment_id) plus the latest JEV verdict and triage state for one stream. No payloads.",
             class: ToolClass::ReadOnly,
             schema: json!({
                 "type": "object",
@@ -144,27 +146,27 @@ pub fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "get_stream_messages",
-            description: "Bounded chronological packet and L7 message excerpts for one stream, with direction, ids, times and explicit truncation marks.",
+            description: "Bounded chronological packet and L7 message excerpts for one stream, with direction, ids, times and explicit truncation marks; parsed HTTP messages carry a structured http object (kind, method, path, status, headers, body). direction is orig (out: leaving our machine) or dest (in: arriving at our machine). A long exchange continues in next_segment_id; read segment_count first.",
             class: ToolClass::ReadOnly,
             schema: json!({
                 "type": "object",
                 "properties": {
                     "stream_id": {"type": "integer"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
-                    "max_entry_bytes": {"type": "integer", "minimum": 128, "maximum": 16384, "default": 4096}
+                    "max_entry_bytes": {"type": "integer", "minimum": 128, "maximum": 262144, "default": 4096}
                 },
                 "required": ["stream_id"]
             }),
         },
         ToolDef {
             name: "get_packet",
-            description: "One known packet with bounded text, hexadecimal and base64 representations.",
+            description: "One known packet with bounded text, hexadecimal and base64 representations. direction is orig (out: leaving our machine) or dest (in: arriving at our machine).",
             class: ToolClass::ReadOnly,
             schema: json!({
                 "type": "object",
                 "properties": {
                     "packet_id": {"type": "integer"},
-                    "max_bytes": {"type": "integer", "minimum": 128, "maximum": 65536, "default": 8192}
+                    "max_bytes": {"type": "integer", "minimum": 128, "maximum": 262144, "default": 8192}
                 },
                 "required": ["packet_id"]
             }),
@@ -1030,17 +1032,41 @@ mod tests {
     }
 
     #[test]
-    fn search_http_requires_header_or_path() {
+    fn search_http_requires_one_of_its_filters() {
         let err = crate::backend::http_search_query(&json!({"limit": 5})).unwrap_err();
-        assert_eq!(err, "one of 'header' or 'path' is required");
+        assert_eq!(
+            err,
+            "one of 'header', 'path', 'status' or 'status_class' is required"
+        );
         let err = crate::backend::http_search_query(&json!({"header": " "})).unwrap_err();
-        assert_eq!(err, "one of 'header' or 'path' is required");
+        assert_eq!(
+            err,
+            "one of 'header', 'path', 'status' or 'status_class' is required"
+        );
 
         let by_header =
             crate::backend::http_search_query(&json!({"header": "User-Agent"})).unwrap();
         assert_eq!(by_header, "header=User-Agent&limit=50");
         let by_path = crate::backend::http_search_query(&json!({"path": "/api/v1"})).unwrap();
         assert!(by_path.starts_with("path=%2Fapi%2Fv1&"));
+
+        let by_status = crate::backend::http_search_query(&json!({"status": 200})).unwrap();
+        assert_eq!(by_status, "status=200&limit=50");
+        let by_class = crate::backend::http_search_query(&json!({"status_class": "2xx"})).unwrap();
+        assert!(by_class.starts_with("status_class=2xx&"));
+        let combined =
+            crate::backend::http_search_query(&json!({"status": 404, "path": "/x"})).unwrap();
+        assert!(combined.contains("status=404") && combined.contains("path=%2Fx"));
+
+        let err = crate::backend::http_search_query(&json!({"status": 99})).unwrap_err();
+        assert_eq!(err, "status must be between 100 and 599, got 99");
+        let err = crate::backend::http_search_query(&json!({"status_class": "6xx"})).unwrap_err();
+        assert_eq!(err, "status_class must be one of 1xx, 2xx, 3xx, 4xx, 5xx");
+        let err = crate::backend::http_search_query(&json!({"status": "200"})).unwrap_err();
+        assert_eq!(
+            err, "one of 'header', 'path', 'status' or 'status_class' is required",
+            "a string status is not a filter"
+        );
 
         let grpc_err = crate::backend::grpc_search_query(&json!({})).unwrap_err();
         assert_eq!(grpc_err, "one of 'method' or 'message' is required");
@@ -1179,6 +1205,44 @@ mod tests {
             "list_services: {}",
             services.description
         );
+        let messages = catalog()
+            .into_iter()
+            .find(|t| t.name == "get_stream_messages")
+            .unwrap();
+        assert!(
+            messages.description.contains("next_segment_id")
+                && messages.description.contains("segment_count"),
+            "get_stream_messages: segment walk not described"
+        );
+        assert_eq!(
+            messages.schema["properties"]["max_entry_bytes"]["maximum"],
+            json!(262144),
+            "the byte cap covers a full 180 KiB response"
+        );
+        let packet = catalog()
+            .into_iter()
+            .find(|t| t.name == "get_packet")
+            .unwrap();
+        assert_eq!(
+            packet.schema["properties"]["max_bytes"]["maximum"],
+            json!(262144)
+        );
+        let summary = catalog()
+            .into_iter()
+            .find(|t| t.name == "get_stream_summary")
+            .unwrap();
+        for field in [
+            "segment_index",
+            "segment_count",
+            "next_segment_id",
+            "prev_segment_id",
+        ] {
+            assert!(
+                summary.description.contains(field),
+                "get_stream_summary: {} not described",
+                field
+            );
+        }
     }
 
     #[test]

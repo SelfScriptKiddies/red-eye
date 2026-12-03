@@ -15,9 +15,11 @@ use crate::api::stream::stream_dto::{stream_direction, tag_direction};
 const DEFAULT_LIMIT: i64 = 20;
 const MAX_LIMIT: i64 = 100;
 const DEFAULT_ENTRY_BYTES: i64 = 4096;
-const MAX_ENTRY_BYTES: i64 = 16384;
+const MAX_ENTRY_BYTES: i64 = 262144;
 const DEFAULT_PACKET_BYTES: i64 = 8192;
-const MAX_PACKET_BYTES: i64 = 65536;
+const MAX_PACKET_BYTES: i64 = 262144;
+// Header sets are small; the higher entry caps are for payload material.
+const MAX_HEADER_BYTES: i64 = 16384;
 const RELATED_MAX_WINDOW_SECS: i64 = 3600;
 const RELATED_MAX_LIMIT: i64 = 20;
 
@@ -371,11 +373,42 @@ async fn stream_summary(
     .await
     .unwrap_or(None);
 
+    let seg: Option<(i32, Option<i64>)> =
+        sqlx::query_as("SELECT segment_index, continuation_of FROM stream WHERE id = $1")
+            .bind(stream_id)
+            .fetch_optional(pool.get_ref())
+            .await
+            .unwrap_or(None);
+    let (segment_index, prev_segment_id) = seg.unwrap_or((1, None));
+    let next_segment_id: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM stream WHERE continuation_of = $1 ORDER BY id LIMIT 1")
+            .bind(stream_id)
+            .fetch_optional(pool.get_ref())
+            .await
+            .unwrap_or(None);
+    let segment_count: i64 = sqlx::query_scalar(
+        // Segments are the stream rows sharing the analyzer's 4-tuple
+        // (see idx_stream_tuple_active); protocol is not part of it.
+        "SELECT COUNT(*) FROM stream \
+         WHERE src_ip = $2::inet AND src_port = $3 AND dst_ip = $4::inet AND dst_port = $5",
+    )
+    .bind(stream_id)
+    .bind(&r.src_ip)
+    .bind(r.src_port)
+    .bind(&r.dst_ip)
+    .bind(r.dst_port)
+    .fetch_one(pool.get_ref())
+    .await
+    .unwrap_or(1);
+
     HttpResponse::Ok().json(json!({
         "stream": stream_json(&r),
         "tags": tags,
         "segment": {
-            "segment_index": segment_index(pool.get_ref(), stream_id).await,
+            "segment_index": segment_index,
+            "segment_count": segment_count,
+            "next_segment_id": next_segment_id,
+            "prev_segment_id": prev_segment_id,
         },
         "latest_jev": jev.map(|(class, sev, attack, rev, id)| json!({
             "id": id, "attack_class": class, "severity": sev,
@@ -386,16 +419,6 @@ async fn stream_summary(
             "stream_revision": rev,
         })),
     }))
-}
-
-async fn segment_index(pool: &PgPool, stream_id: i64) -> i32 {
-    sqlx::query_scalar::<_, i32>("SELECT segment_index FROM stream WHERE id = $1")
-        .bind(stream_id)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(1)
 }
 
 /// Unknown stream ids must 404 before any data query runs.
@@ -436,10 +459,12 @@ async fn stream_messages(
         .unwrap_or(DEFAULT_ENTRY_BYTES)
         .clamp(128, MAX_ENTRY_BYTES);
 
-    // Raw excerpts: bounded byte slices ordered chronologically.
-    let raw: Vec<serde_json::Value> = sqlx::query_as::<_, (i64, String, i64, Vec<u8>)>(
+    // Raw excerpts: bounded byte slices ordered chronologically, with the
+    // full row size so truncation is reportable without a second query.
+    let raw: Vec<serde_json::Value> = sqlx::query_as::<_, (i64, String, i64, i64, Vec<u8>)>(
         r#"
-        SELECT id, direction, timestamp, substring(packet_data from 1 for $3)
+        SELECT id, direction, timestamp, octet_length(packet_data)::bigint,
+               substring(packet_data from 1 for $3)
         FROM packets WHERE stream_id = $1
         ORDER BY timestamp ASC, id ASC LIMIT $2
         "#,
@@ -451,11 +476,11 @@ async fn stream_messages(
     .await
     .unwrap_or_default()
     .into_iter()
-    .map(|(id, direction, ts, data)| {
+    .map(|(id, direction, ts, total, data)| {
         let full = data.len() as i64 > max_entry;
         let mut bytes = data;
         bytes.truncate(max_entry.max(0) as usize);
-        json!({
+        let mut item = json!({
             "kind": "packet",
             "id": id,
             "direction": direction,
@@ -463,35 +488,122 @@ async fn stream_messages(
             "text_preview": text_preview(&bytes),
             "hex_preview": hex_preview(&bytes),
             "truncated": full,
-        })
+            "bytes_total": total,
+        });
+        if let Some(label) = direction_label(&direction) {
+            item["direction_label"] = json!(label);
+        }
+        item
     })
     .collect();
 
-    let l7: Vec<serde_json::Value> =
-        sqlx::query_as::<_, (i64, bool, Option<String>, Option<String>, Option<i16>, i64)>(
-            r#"
-        SELECT id, is_request, method, path, status_code, timestamp
-        FROM http_message WHERE stream_id = $1
-        ORDER BY timestamp ASC, id ASC LIMIT $2
+    // L7 rows with their packet's direction and payload prefix, so the
+    // structured http object carries headers and a bounded body without
+    // a second round trip per message.
+    #[derive(sqlx::FromRow)]
+    struct L7MessageRow {
+        id: i64,
+        is_request: bool,
+        method: Option<String>,
+        path: Option<String>,
+        status_code: Option<i16>,
+        timestamp: i64,
+        packet_id: i64,
+        direction: Option<String>,
+        data: Option<Vec<u8>>,
+        bytes_total: Option<i64>,
+        header_set_id: Option<i64>,
+        body_offset: Option<i32>,
+        body_length: Option<i32>,
+    }
+
+    let l7_rows: Vec<L7MessageRow> = sqlx::query_as(
+        r#"
+        SELECT hm.id, hm.is_request, hm.method, hm.path, hm.status_code, hm.timestamp,
+               hm.packet_id, p.direction, substring(p.packet_data from 1 for $3) AS data,
+               octet_length(p.packet_data)::bigint AS bytes_total, hm.header_set_id,
+               hm.body_offset, hm.body_length
+        FROM http_message hm
+        LEFT JOIN packets p ON p.id = hm.packet_id AND p.timestamp = hm.timestamp
+        WHERE hm.stream_id = $1
+        ORDER BY hm.timestamp ASC, hm.id ASC LIMIT $2
         "#,
+    )
+    .bind(stream_id)
+    .bind(limit)
+    .bind(max_entry as i32 * 2 + 1)
+    .fetch_all(pool.get_ref())
+    .await
+    .unwrap_or_default();
+
+    let mut headers_by_set: std::collections::HashMap<i64, serde_json::Value> =
+        std::collections::HashMap::new();
+    let hs_ids: Vec<i64> = l7_rows.iter().filter_map(|r| r.header_set_id).collect();
+    if !hs_ids.is_empty() {
+        for (id, headers) in sqlx::query_as::<_, (i64, serde_json::Value)>(
+            "SELECT id, headers FROM header_set WHERE id = ANY($1)",
         )
-        .bind(stream_id)
-        .bind(limit)
+        .bind(&hs_ids)
         .fetch_all(pool.get_ref())
         .await
         .unwrap_or_default()
+        {
+            headers_by_set.insert(id, headers);
+        }
+    }
+
+    let l7: Vec<serde_json::Value> = l7_rows
         .into_iter()
-        .map(|(id, is_request, method, path_, status, ts)| {
-            json!({
+        .map(|r| {
+            let L7MessageRow {
+                id,
+                is_request,
+                method,
+                path: path_,
+                status_code: status,
+                timestamp: ts,
+                packet_id,
+                direction,
+                data,
+                bytes_total: total,
+                header_set_id: hs_id,
+                body_offset,
+                body_length,
+            } = r;
+            let data_len = data.as_ref().map_or(0, |d| d.len() as i64);
+            let total = total.unwrap_or(data_len);
+            let truncated = data_len > max_entry;
+            let body = body_excerpt(data.as_deref(), body_offset, body_length, max_entry);
+            let mut bytes = data.unwrap_or_default();
+            bytes.truncate(max_entry.max(0) as usize);
+            let mut item = json!({
                 "kind": "http_message",
                 "id": id,
+                "packet_id": packet_id,
                 "is_request": is_request,
                 "method": method,
                 "path": path_,
                 "status_code": status,
                 "timestamp": ts,
-                "body_omitted": true,
-            })
+                "text": text_preview(&bytes),
+                "truncated": truncated,
+                "bytes_total": total,
+                "http": http_object(
+                    is_request,
+                    method.as_deref(),
+                    path_.as_deref(),
+                    status,
+                    hs_id.and_then(|h| headers_by_set.get(&h)),
+                    &body,
+                ),
+            });
+            if let Some(dir) = &direction {
+                item["direction"] = json!(dir);
+                if let Some(label) = direction_label(dir) {
+                    item["direction_label"] = json!(label);
+                }
+            }
+            item
         })
         .collect();
 
@@ -516,6 +628,68 @@ fn text_preview(bytes: &[u8]) -> String {
         })
         .collect();
     s
+}
+
+/// packets.direction uses the analyzer's convention (see
+/// special_triggers.rs): orig = leaving our machine, dest = arriving.
+pub(crate) fn direction_label(direction: &str) -> Option<&'static str> {
+    match direction {
+        "orig" => Some("out"),
+        "dest" => Some("in"),
+        _ => None,
+    }
+}
+
+/// Structured view of one parsed HTTP message for small models: envelope,
+/// header_set headers and the bounded body text.
+fn http_object(
+    is_request: bool,
+    method: Option<&str>,
+    path: Option<&str>,
+    status: Option<i16>,
+    headers: Option<&serde_json::Value>,
+    body: &str,
+) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "kind".to_string(),
+        json!(if is_request { "request" } else { "response" }),
+    );
+    if let Some(v) = method {
+        obj.insert("method".to_string(), json!(v));
+    }
+    if let Some(v) = path {
+        obj.insert("path".to_string(), json!(v));
+    }
+    if let Some(v) = status {
+        obj.insert("status".to_string(), json!(v));
+    }
+    obj.insert(
+        "headers".to_string(),
+        headers.cloned().unwrap_or_else(|| json!({})),
+    );
+    obj.insert("body".to_string(), json!(body));
+    serde_json::Value::Object(obj)
+}
+
+/// body_length bytes at body_offset inside the original packet bytes
+/// (analyzer semantics), rendered as text and capped at max_entry.
+fn body_excerpt(
+    data: Option<&[u8]>,
+    body_offset: Option<i32>,
+    body_length: Option<i32>,
+    max_entry: i64,
+) -> String {
+    let (Some(data), Some(off), Some(len)) = (data, body_offset, body_length) else {
+        return String::new();
+    };
+    if len <= 0 || off < 0 || off as usize > data.len() {
+        return String::new();
+    }
+    let start = off as usize;
+    let avail = data.len() - start;
+    let take = (len as usize).min(avail).min(max_entry.max(0) as usize);
+    text_preview(&data[start..start + take])
 }
 
 fn hex_preview(bytes: &[u8]) -> String {
@@ -551,9 +725,10 @@ async fn get_packet(
         .max_bytes
         .unwrap_or(DEFAULT_PACKET_BYTES)
         .clamp(128, MAX_PACKET_BYTES);
-    let row: Option<(i64, i64, String, i64, Vec<u8>)> = sqlx::query_as(
+    let row: Option<(i64, i64, String, i64, i64, Vec<u8>)> = sqlx::query_as(
         r#"
-        SELECT id, stream_id, direction, timestamp, substring(packet_data from 1 for $2)
+        SELECT id, stream_id, direction, timestamp, octet_length(packet_data)::bigint,
+               substring(packet_data from 1 for $2)
         FROM packets WHERE id = $1 ORDER BY timestamp DESC LIMIT 1
         "#,
     )
@@ -562,24 +737,29 @@ async fn get_packet(
     .fetch_optional(pool.get_ref())
     .await
     .unwrap_or(None);
-    let Some((pid, stream_id, direction, ts, data)) = row else {
+    let Some((pid, stream_id, direction, ts, total, data)) = row else {
         return HttpResponse::NotFound().json(json!({"error": "packet not found"}));
     };
     let truncated = data.len() as i64 > max_bytes;
     let mut bytes = data;
     bytes.truncate(max_bytes.max(0) as usize);
     use base64::Engine;
-    HttpResponse::Ok().json(json!({
+    let mut body = json!({
         "id": pid,
         "stream_id": stream_id,
         "direction": direction,
         "timestamp": ts,
         "size_capped": bytes.len(),
         "truncated": truncated,
+        "bytes_total": total,
         "text": text_preview(&bytes),
         "hex": hex_preview(&bytes),
         "base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
-    }))
+    });
+    if let Some(label) = direction_label(&direction) {
+        body["direction_label"] = json!(label);
+    }
+    HttpResponse::Ok().json(body)
 }
 
 /// GET /api/mcp/message/{id}/headers: one known HTTP message's headers,
@@ -598,7 +778,7 @@ async fn get_message_headers(
     let max_bytes = q
         .max_bytes
         .unwrap_or(DEFAULT_ENTRY_BYTES)
-        .clamp(128, MAX_ENTRY_BYTES);
+        .clamp(128, MAX_HEADER_BYTES);
     let row: Option<(i64, i64, Option<i64>)> = sqlx::query_as(
         "SELECT id, stream_id, header_set_id FROM http_message WHERE id = $1 ORDER BY timestamp DESC LIMIT 1",
     )
@@ -886,6 +1066,307 @@ mod tests {
         let s = hex_preview(&vec![0xab_u8; 2000]);
         assert!(s.ends_with("..."));
         assert!(s.len() < 2100);
+    }
+
+    #[test]
+    fn direction_labels_follow_the_analyzer_convention() {
+        // special_triggers.rs: Inbound -> 'dest', Outbound -> 'orig'.
+        assert_eq!(direction_label("orig"), Some("out"));
+        assert_eq!(direction_label("dest"), Some("in"));
+        assert_eq!(
+            direction_label("c2s"),
+            None,
+            "unknown values stay unlabeled"
+        );
+    }
+
+    #[test]
+    fn stream_messages_carry_structured_http() {
+        let obj = http_object(
+            false,
+            Some("GET"),
+            Some("/a"),
+            Some(200),
+            Some(&json!({"Server": "nginx"})),
+            "body text",
+        );
+        assert_eq!(obj["kind"], "response");
+        assert_eq!(obj["method"], "GET");
+        assert_eq!(obj["path"], "/a");
+        assert_eq!(obj["status"], 200);
+        assert_eq!(obj["headers"], json!({"Server": "nginx"}));
+        assert_eq!(obj["body"], "body text");
+
+        let request = http_object(true, Some("POST"), None, None, None, "");
+        assert_eq!(request["kind"], "request");
+        assert!(
+            request.get("path").is_none(),
+            "absent envelope fields are omitted"
+        );
+        assert!(request.get("status").is_none());
+        assert_eq!(request["headers"], json!({}));
+
+        let payload = b"HTTP/1.1 200 OK\r\n\r\nbig response body";
+        let body = body_excerpt(
+            Some(payload),
+            Some(19),
+            Some((payload.len() - 19) as i32),
+            4096,
+        );
+        assert_eq!(body, "big response body");
+        let capped = body_excerpt(Some(payload), Some(19), Some(1000), 4);
+        assert_eq!(capped, "big ", "the cap is the entry byte cap");
+        assert_eq!(body_excerpt(Some(payload), Some(9999), Some(5), 4096), "");
+        assert_eq!(body_excerpt(None, Some(0), Some(1), 4096), "");
+    }
+
+    #[actix_web::test]
+    #[ignore = "needs a scratch Postgres initialized from database/init (MCP_TEST_DATABASE_URL)"]
+    async fn mcp_stream_messages_return_structured_http_and_segments() {
+        let url = std::env::var("MCP_TEST_DATABASE_URL").expect("MCP_TEST_DATABASE_URL is not set");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&url)
+            .await
+            .expect("connect to the scratch database");
+
+        sqlx::query(
+            "INSERT INTO app_settings (key, value) VALUES ('mcp_service_token', $1)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(crate::api::soc::bearer::token_hash(
+            "live-test-service-token",
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // A re-run against the same scratch database starts with the
+        // previous run's rows still present; remove them first.
+        sqlx::query(
+            "DELETE FROM http_message WHERE stream_id IN \
+             (SELECT id FROM stream WHERE agent_id = 'vulnbox-http')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "DELETE FROM packets WHERE stream_id IN \
+             (SELECT id FROM stream WHERE agent_id = 'vulnbox-http')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM stream WHERE agent_id = 'vulnbox-http'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM service WHERE name = 'http-live-svc'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let hash: i64 = 424_242;
+        sqlx::query("DELETE FROM header_set WHERE hash = $1")
+            .bind(hash)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "INSERT INTO service (name, port, protocol) VALUES ('http-live-svc', 8080, 'TCP')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let service_id: i64 =
+            sqlx::query_scalar("SELECT id FROM service WHERE name = 'http-live-svc' LIMIT 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO stream (src_ip, src_port, dst_ip, dst_port, protocol, active, service_id, agent_id)
+            VALUES ('10.10.4.4', 40404, '10.10.4.9', 8080, 'TCP', FALSE, $1, 'vulnbox-http')
+            "#,
+        )
+        .bind(service_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let stream_id: i64 = sqlx::query_scalar(
+            "SELECT id FROM stream WHERE agent_id = 'vulnbox-http' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let request_bytes = b"GET /flag.txt HTTP/1.1\r\nHost: vulnbox\r\nAccept: */*\r\n\r\n";
+        let request_packet: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO packets (timestamp, timestamp_microseconds, direction, stream_id, packet_data)
+            VALUES (1000, 1000, 'orig', $1, $2) RETURNING id
+            "#,
+        )
+        .bind(stream_id)
+        .bind(request_bytes)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let header_set: i64 = sqlx::query_scalar(
+            "INSERT INTO header_set (hash, headers) VALUES ($1, $2::jsonb) RETURNING id",
+        )
+        .bind(hash)
+        .bind(r#"{"Host": "vulnbox", "Accept": "*/*"}"#)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO http_message (stream_id, packet_id, is_request, method, path, status_code,
+                                      http_version, content_length, body_offset, body_length,
+                                      header_set_id, timestamp)
+            VALUES ($1, $2, TRUE, 'GET', '/flag.txt', NULL, '1.1', 0, 0, 0, $3, 1000)
+            "#,
+        )
+        .bind(stream_id)
+        .bind(request_packet)
+        .bind(header_set)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // A response with a body cut out of a large packet payload.
+        let mut response_bytes = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n".to_vec();
+        let body_offset = response_bytes.len() as i32;
+        response_bytes.extend_from_slice(b"FLAG{structured_http}");
+        response_bytes.extend(vec![b'x'; 5000]);
+        let response_packet: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO packets (timestamp, timestamp_microseconds, direction, stream_id, packet_data)
+            VALUES (1001, 1001, 'dest', $1, $2) RETURNING id
+            "#,
+        )
+        .bind(stream_id)
+        .bind(&response_bytes)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO http_message (stream_id, packet_id, is_request, method, path, status_code,
+                                      http_version, content_type, content_length, body_offset,
+                                      body_length, header_set_id, timestamp)
+            VALUES ($1, $2, FALSE, NULL, NULL, 200, '1.1', 'text/plain', 5021, $3, 5021, NULL, 1001)
+            "#,
+        )
+        .bind(stream_id)
+        .bind(response_packet)
+        .bind(body_offset)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let app = actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(web::Data::new(pool.clone()))
+                .service(web::scope("/api").configure(config)),
+        )
+        .await;
+        let get = |uri: &str| {
+            actix_web::test::TestRequest::get()
+                .uri(uri)
+                .insert_header(("Authorization", "Bearer live-test-service-token"))
+                .to_request()
+        };
+
+        let resp = actix_web::test::call_service(
+            &app,
+            get(&format!("/api/mcp/stream/{}/messages", stream_id)),
+        )
+        .await;
+        let status = resp.status();
+        let body: serde_json::Value = actix_web::test::read_body_json(resp).await;
+        assert_eq!(status, 200, "messages: {}", body["error"]);
+
+        let packets = body["packets"].as_array().expect("packets is an array");
+        assert_eq!(packets.len(), 2, "both packets are listed");
+        let outgoing = packets
+            .iter()
+            .find(|p| p["id"] == request_packet)
+            .expect("the outgoing packet is listed");
+        assert_eq!(outgoing["direction"], "orig");
+        assert_eq!(outgoing["direction_label"], "out");
+        assert_eq!(outgoing["truncated"], json!(false));
+        assert_eq!(
+            outgoing["bytes_total"],
+            request_bytes.len() as i64,
+            "bytes_total reports the full row size"
+        );
+
+        let l7 = body["http_messages"].as_array().expect("http is an array");
+        assert_eq!(l7.len(), 2, "both parsed messages are listed");
+
+        let request_item = l7
+            .iter()
+            .find(|m| m["http"]["kind"] == "request")
+            .expect("the request is listed");
+        assert_eq!(request_item["packet_id"], request_packet);
+        assert_eq!(request_item["direction"], "orig");
+        assert_eq!(request_item["direction_label"], "out");
+        assert_eq!(request_item["http"]["method"], "GET");
+        assert_eq!(request_item["http"]["path"], "/flag.txt");
+        assert!(
+            request_item["http"].get("status").is_none(),
+            "a request carries no status field in the structured object"
+        );
+        assert_eq!(request_item["http"]["headers"]["Host"], "vulnbox");
+        assert_eq!(request_item["http"]["headers"]["Accept"], "*/*");
+        assert!(
+            request_item["text"]
+                .as_str()
+                .expect("text is a string")
+                .contains("GET /flag.txt"),
+            "every item keeps its text frame"
+        );
+
+        let response_item = l7
+            .iter()
+            .find(|m| m["http"]["kind"] == "response")
+            .expect("the response is listed");
+        assert_eq!(response_item["direction"], "dest");
+        assert_eq!(response_item["direction_label"], "in");
+        assert_eq!(response_item["http"]["status"], 200);
+        assert_eq!(response_item["http"]["method"], serde_json::Value::Null);
+        assert!(
+            response_item["http"]["body"]
+                .as_str()
+                .expect("body is a string")
+                .starts_with("FLAG{structured_http}"),
+            "the body comes from body_offset/body_length"
+        );
+        assert_eq!(response_item["truncated"], json!(true));
+        assert_eq!(response_item["bytes_total"], response_bytes.len() as i64);
+        assert!(
+            response_item["http"]["body"].as_str().expect("body").len() <= 4096,
+            "the body honors the default entry cap"
+        );
+
+        let resp = actix_web::test::call_service(
+            &app,
+            get(&format!("/api/mcp/stream/{}/summary", stream_id)),
+        )
+        .await;
+        let status = resp.status();
+        let summary: serde_json::Value = actix_web::test::read_body_json(resp).await;
+        assert_eq!(status, 200, "summary: {}", summary["error"]);
+        let segment = &summary["segment"];
+        assert_eq!(segment["segment_index"], 1);
+        assert!(
+            segment["segment_count"].as_i64().unwrap_or(0) >= 1,
+            "segment_count counts the rows of the 4-tuple"
+        );
+        assert!(segment["next_segment_id"].is_null());
+        assert!(segment["prev_segment_id"].is_null());
     }
 
     #[actix_web::test]
