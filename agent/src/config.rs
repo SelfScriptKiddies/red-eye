@@ -26,6 +26,10 @@ pub struct AgentConfig {
     #[arg(long, env = "NATS_HOST", default_value = "nats:4222")]
     pub nats_host: String,
 
+    /// CA file to trust for NATS TLS; empty means the bundled roots only
+    #[arg(long, env = "NATS_CA_FILE", default_value = "")]
+    pub nats_ca_file: String,
+
     /// NATS login
     #[arg(long, env = "NATS_LOGIN", default_value = "username")]
     pub nats_login: String,
