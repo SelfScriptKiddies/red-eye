@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -39,12 +40,7 @@ pub struct NatsClient {
 
 impl NatsClient {
     pub async fn connect(config: &AgentConfig, agent_id: &str) -> anyhow::Result<Self> {
-        let client = ConnectOptions::with_user_and_password(
-            config.nats_login.clone(),
-            config.nats_password.clone(),
-        )
-        .connect(&config.nats_host)
-        .await?;
+        let client = connect_options(config)?.connect(&config.nats_host).await?;
 
         let (packet_tx, packet_rx) = mpsc::channel::<RawPacket>(PACKET_QUEUE_CAPACITY);
         let batch_drops = Arc::new(AtomicU64::new(0));
@@ -107,6 +103,32 @@ impl NatsClient {
         let sub = self.client.subscribe(topic).await?;
         Ok(sub)
     }
+}
+
+/// Empty or unset nats_ca_file means the bundled roots only.
+fn ca_root_path(config: &AgentConfig) -> Option<PathBuf> {
+    let trimmed = config.nats_ca_file.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+/// Credentials plus the optional CA root; every agent connect goes through
+/// this so TLS setup cannot drift between call sites.
+fn connect_options(config: &AgentConfig) -> anyhow::Result<ConnectOptions> {
+    let options = ConnectOptions::with_user_and_password(
+        config.nats_login.clone(),
+        config.nats_password.clone(),
+    );
+    let Some(path) = ca_root_path(config) else {
+        return Ok(options);
+    };
+    // Fail here naming the path: async-nats would surface a missing file
+    // only as an inner io error at connect time.
+    let meta = std::fs::metadata(&path)
+        .map_err(|e| anyhow::anyhow!("NATS CA file {} is unreadable: {}", path.display(), e))?;
+    if !meta.is_file() {
+        anyhow::bail!("NATS CA file {} is not a regular file", path.display());
+    }
+    Ok(options.add_root_certificates(path))
 }
 
 /// Packets lost in the batcher (queue full or a failed publish loses the
@@ -240,6 +262,7 @@ async fn publish_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
     use futures::StreamExt;
 
     #[test]
@@ -272,6 +295,62 @@ mod tests {
         assert_eq!(batch.packets[0].tv_usec, 1);
         assert_eq!(batch.packets[0].tv_sec, 2);
         assert_eq!(batch.packets[0].ethernet_frame, vec![9]);
+    }
+
+    #[test]
+    fn nats_ca_file_empty_means_no_extra_roots() {
+        let config = AgentConfig::parse_from(["red-eye-agent", "--nats-ca-file", ""]);
+        assert_eq!(config.nats_ca_file, "");
+        assert!(ca_root_path(&config).is_none());
+        assert!(connect_options(&config).is_ok());
+    }
+
+    #[test]
+    fn nats_ca_file_set_adds_the_file_as_root() {
+        let dir =
+            std::env::temp_dir().join(format!("red-eye-agent-ca-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = dir.join("stand-ca.pem");
+        // Invented PEM: the options builder stores the path only; a bad
+        // certificate would surface at handshake time, not here.
+        std::fs::write(
+            &ca,
+            "-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+
+        let config =
+            AgentConfig::parse_from(["red-eye-agent", "--nats-ca-file", ca.to_str().unwrap()]);
+        assert_eq!(ca_root_path(&config).as_deref(), Some(ca.as_path()));
+        assert!(connect_options(&config).is_ok());
+
+        let missing = dir.join("no-such-ca.pem");
+        let config =
+            AgentConfig::parse_from(["red-eye-agent", "--nats-ca-file", missing.to_str().unwrap()]);
+        let err = connect_options(&config).unwrap_err().to_string();
+        assert!(
+            err.contains(missing.to_str().unwrap()),
+            "error must name the path: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(non_snake_case)] // the name is specified by the spec verbatim
+    fn nats_host_tls_scheme_is_kept_asIs() {
+        let config = AgentConfig::parse_from([
+            "red-eye-agent",
+            "--nats-host",
+            "tls://nats.example:4222",
+            "--nats-ca-file",
+            "",
+        ]);
+        // The scheme is async-nats' business: the agent must not strip or
+        // rewrite it on the way to connect().
+        assert_eq!(config.nats_host, "tls://nats.example:4222");
+        assert!(connect_options(&config).is_ok());
     }
 
     /// Batch losses are counted in packets, not events: a failed publish of
@@ -382,7 +461,6 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a scratch NATS broker (NATS_TEST_URL, default nats://127.0.0.1:4222)"]
     async fn nats_partial_batch_flushes_on_timer_live() {
-        use clap::Parser;
         use futures::StreamExt;
 
         let url = std::env::var("NATS_TEST_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
