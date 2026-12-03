@@ -32,6 +32,8 @@ pub struct AgentStatus {
     pub broadcast_drops: u64,
     /// Packets dropped because the sniffer's capture -> NATS queue was full.
     pub sniffer_queue_drops: u64,
+    /// Packets lost in the NATS batcher (queue full or failed publish).
+    pub batcher_queue_drops: u64,
     /// Fresh UUID per agent process start; the backend publishes a full
     /// configuration snapshot whenever it changes.
     pub boot_id: String,
@@ -171,6 +173,7 @@ pub fn spawn_heartbeat(
                 version: crate::version::FULL.to_string(),
                 broadcast_drops,
                 sniffer_queue_drops: state.health.queue_drops(),
+                batcher_queue_drops: nats.batch_queue_drops(),
                 boot_id: state.boot_id.clone(),
                 interface: state.config_source.interface.clone(),
                 machine_ip: state.config_source.machine_ip.clone(),

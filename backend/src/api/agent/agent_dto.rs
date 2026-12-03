@@ -71,6 +71,14 @@ pub struct AgentInfo {
     /// proxied (capture-source conflict bug detector).
     #[serde(default)]
     pub capture_source_conflicts: Option<u64>,
+    /// Packets dropped because the agent's capture -> NATS queue was full.
+    /// None = older agent binary; growing values mean lost capture packets.
+    #[serde(default)]
+    pub sniffer_queue_drops: Option<u64>,
+    /// Packets lost in the agent's NATS batcher (queue full or failed
+    /// publish). None = older agent binary.
+    #[serde(default)]
+    pub batcher_queue_drops: Option<u64>,
     /// Packets the harpoon capture forwarder dropped (broadcast lag).
     #[serde(default)]
     pub forwarder_drops: Option<u64>,
@@ -224,6 +232,49 @@ mod tests {
         let info: AgentInfo = serde_json::from_value(json).unwrap();
         assert_eq!(info.agent_id, "team-1");
         assert_eq!(info.sniffer_ports, vec!["80/tcp", "8080/udp"]);
+    }
+
+    /// The agent's drop counters must survive the round trip: parse from the
+    /// heartbeat and serialize back out through /api/agent (missing fields
+    /// on old agents stay absent, never a parse error).
+    #[test]
+    fn agent_drop_counters_round_trip_through_the_dto() {
+        let json = serde_json::json!({
+            "agent_id": "team-1",
+            "uptime_secs": 60,
+            "sniffer_active": true,
+            "harpoon_rules": [],
+            "sniffer_queue_drops": 41,
+            "batcher_queue_drops": 32,
+            "timestamp_ms": 1_791_464_509_000u64,
+        });
+        let info: AgentInfo = serde_json::from_value(json).unwrap();
+        assert_eq!(info.sniffer_queue_drops, Some(41));
+        assert_eq!(info.batcher_queue_drops, Some(32));
+
+        let out = serde_json::to_value(&info).unwrap();
+        assert_eq!(out["sniffer_queue_drops"], 41);
+        assert_eq!(out["batcher_queue_drops"], 32);
+    }
+
+    #[test]
+    fn heartbeat_without_drop_counters_parses_as_absent() {
+        let json = serde_json::json!({
+            "agent_id": "old-agent",
+            "uptime_secs": 60,
+            "sniffer_active": true,
+            "harpoon_rules": [],
+            "timestamp_ms": 1_791_464_509_000u64,
+        });
+        let info: AgentInfo = serde_json::from_value(json).unwrap();
+        assert_eq!(info.sniffer_queue_drops, None);
+        assert_eq!(info.batcher_queue_drops, None);
+        let out = serde_json::to_value(&info).unwrap();
+        assert!(
+            out.get("sniffer_queue_drops").is_some(),
+            "null, not dropped"
+        );
+        assert_eq!(out["batcher_queue_drops"], serde_json::Value::Null);
     }
 
     #[test]

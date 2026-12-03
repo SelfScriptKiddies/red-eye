@@ -396,6 +396,11 @@ async fn update_service(
     if body.is_global.is_none() {
         validated.is_global = existing.is_global;
     }
+    // Same as the REST update: omitted http_parse keeps the stored value
+    // instead of the create default.
+    if body.http_parse.is_none() {
+        validated.http_parse = existing.http_parse;
+    }
     match service_service
         .update_service(&validated, body.agent_ids.clone())
         .await

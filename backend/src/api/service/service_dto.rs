@@ -88,12 +88,39 @@ impl From<ServiceTransfer> for Service {
             merge_adjacent_packets: transfer.merge_adjacent_packets.unwrap_or(false),
             inflate_websockets: transfer.inflate_websockets.unwrap_or(false),
             decrypt_tls: transfer.decrypt_tls.unwrap_or(false),
-            http_parse: transfer.http_parse.unwrap_or(false),
+            // The flag is an opt-out for non-HTTP protocols on a
+            // registered port, so an omitted field means "parse".
+            http_parse: transfer.http_parse.unwrap_or(true),
             http2_parse: transfer.http2_parse.unwrap_or(false),
             alert_flag_leak: transfer.alert_flag_leak.unwrap_or(false),
             protocol,
             is_global: transfer.is_global.unwrap_or(true),
             agent_ids: transfer.agent_ids.unwrap_or_default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_defaults_http_parse_to_true() {
+        let transfer: ServiceTransfer = serde_json::from_value(serde_json::json!({
+            "name": "web", "port": 8080, "protocol": "TCP",
+        }))
+        .unwrap();
+        let service: Service = transfer.into();
+        assert!(service.http_parse);
+    }
+
+    #[test]
+    fn create_keeps_an_explicit_false() {
+        let transfer: ServiceTransfer = serde_json::from_value(serde_json::json!({
+            "name": "dns", "port": 53, "protocol": "UDP", "http_parse": false,
+        }))
+        .unwrap();
+        let service: Service = transfer.into();
+        assert!(!service.http_parse);
     }
 }

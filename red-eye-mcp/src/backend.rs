@@ -185,7 +185,7 @@ impl BackendClient {
             "/api/mcp/stream/{}/messages?limit={}&max_entry_bytes={}",
             stream_id,
             limit.clamp(1, 100),
-            max_entry_bytes.clamp(128, 16384)
+            max_entry_bytes.clamp(128, 262144)
         ))
         .await
     }
@@ -194,7 +194,7 @@ impl BackendClient {
         self.get(&format!(
             "/api/mcp/packet/{}?max_bytes={}",
             packet_id,
-            max_bytes.clamp(128, 65536)
+            max_bytes.clamp(128, 262144)
         ))
         .await
     }
@@ -446,16 +446,52 @@ pub fn text_search_query(args: &Value) -> Result<String, String> {
     Ok(q.join("&"))
 }
 
-/// GET /api/mcp/http-search query: exactly one of header/path is needed.
+/// "2xx" selects status codes 200..299; only 1xx..5xx parse. Mirrors the
+/// backend's parser so the tool answers with the backend's own error text.
+fn parse_status_class(raw: &str) -> Option<i16> {
+    let bytes = raw.as_bytes();
+    if raw.len() == 3 && (b'1'..=b'5').contains(&bytes[0]) && &raw[1..] == "xx" {
+        Some((bytes[0] - b'0') as i16)
+    } else {
+        None
+    }
+}
+
+/// GET /api/mcp/http-search query: at least one of header/path/status/
+/// status_class is needed.
 pub fn http_search_query(args: &Value) -> Result<String, String> {
     let header = args.get("header").and_then(|v| v.as_str()).map(str::trim);
     let path = args.get("path").and_then(|v| v.as_str()).map(str::trim);
-    if header.map(str::is_empty).unwrap_or(true) && path.map(str::is_empty).unwrap_or(true) {
-        return Err("one of 'header' or 'path' is required".to_string());
+    let status = args.get("status").and_then(|v| v.as_i64());
+    if let Some(code) = status.filter(|s| !(100..=599).contains(s)) {
+        return Err(format!("status must be between 100 and 599, got {}", code));
+    }
+    let status_class_raw = args
+        .get("status_class")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(raw) = status_class_raw
+        && parse_status_class(raw).is_none()
+    {
+        return Err("status_class must be one of 1xx, 2xx, 3xx, 4xx, 5xx".to_string());
+    }
+    if header.map(str::is_empty).unwrap_or(true)
+        && path.map(str::is_empty).unwrap_or(true)
+        && status.is_none()
+        && status_class_raw.is_none()
+    {
+        return Err("one of 'header', 'path', 'status' or 'status_class' is required".to_string());
     }
     let mut q = Vec::new();
     push_optional(&mut q, args, "header");
     push_optional(&mut q, args, "path");
+    if let Some(v) = status {
+        q.push(format!("status={}", v));
+    }
+    if let Some(raw) = status_class_raw {
+        q.push(format!("status_class={}", raw));
+    }
     push_optional(&mut q, args, "service_name");
     push_window(&mut q, window_bounds_ms(args)?);
     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50);

@@ -50,7 +50,9 @@ pub struct HttpMessageFull {
 }
 
 /// One HTTP message hit of the bounded message search: identity and
-/// envelope only, never headers or body material.
+/// envelope only, never headers or body material. `direction` is the
+/// wire direction of the packet the message rode in, when the packet
+/// row is still present.
 #[derive(Debug, sqlx::FromRow)]
 pub struct HttpMessageHit {
     pub message_id: i64,
@@ -61,6 +63,7 @@ pub struct HttpMessageHit {
     pub method: Option<String>,
     pub path: Option<String>,
     pub status_code: Option<i16>,
+    pub direction: Option<String>,
     pub hits: i64,
 }
 

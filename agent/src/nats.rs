@@ -72,9 +72,8 @@ impl NatsClient {
         &self.client
     }
 
-    /// Packets dropped because the batching queue was full (broker slow or
-    /// down). Losing packets is acceptable degradation; blocking the
-    /// capture pipeline is not.
+    /// Packets lost in the batcher: queue full (broker slow or down) or a
+    /// failed publish. Losing packets is acceptable; blocking capture is not.
     pub fn batch_queue_drops(&self) -> u64 {
         self.batch_drops.load(Ordering::Relaxed)
     }
@@ -84,21 +83,7 @@ impl NatsClient {
     /// Sync on purpose — callers are packet-forwarding loops that must not
     /// await a broker.
     pub fn send_packet(&self, packet: RawPacket) {
-        match self.packet_tx.try_send(packet) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                let dropped = self.batch_drops.fetch_add(1, Ordering::Relaxed) + 1;
-                if dropped.is_multiple_of(1000) {
-                    warn!(
-                        "NATS packet batching queue full, packets dropped so far: {}",
-                        dropped
-                    );
-                }
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                error!("Packet batcher task is gone, dropping packet");
-            }
-        }
+        queue_packet(&self.packet_tx, &self.batch_drops, packet);
     }
 
     pub async fn send_heartbeat(&self, status_json: Vec<u8>) {
@@ -121,6 +106,32 @@ impl NatsClient {
         let topic = format!("agent_commands.{}", self.agent_id);
         let sub = self.client.subscribe(topic).await?;
         Ok(sub)
+    }
+}
+
+/// Packets lost in the batcher (queue full or a failed publish loses the
+/// whole batch); the heartbeat reports the total as batcher_queue_drops.
+fn note_batch_loss(drops: &AtomicU64, packets: usize) -> u64 {
+    drops.fetch_add(packets as u64, Ordering::Relaxed) + packets as u64
+}
+
+/// Never-blocking enqueue with counting: a full queue is a counted drop, a
+/// gone batcher is an error (the pipeline is dying anyway), not a drop.
+fn queue_packet(tx: &mpsc::Sender<RawPacket>, drops: &AtomicU64, packet: RawPacket) {
+    match tx.try_send(packet) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            let dropped = note_batch_loss(drops, 1);
+            if dropped.is_multiple_of(1000) {
+                warn!(
+                    "NATS packet batching queue full, packets dropped so far: {}",
+                    dropped
+                );
+            }
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            error!("Packet batcher task is gone, dropping packet");
+        }
     }
 }
 
@@ -212,11 +223,13 @@ async fn publish_batch(
             // Encode of a Vec of tuples cannot realistically fail; if it
             // does, count the loss and move on (degradation, not crash).
             error!("Failed to encode packet batch ({} packets): {}", count, e);
-            drops.fetch_add(count as u64, Ordering::Relaxed);
+            note_batch_loss(drops, count);
             return;
         }
     };
     if let Err(e) = client.publish(topic.to_string(), payload.into()).await {
+        // A failed publish loses the whole batch: count it, not just log it.
+        note_batch_loss(drops, count);
         error!(
             "Failed to send packet batch ({} packets) to NATS: {}",
             count, e
@@ -259,6 +272,39 @@ mod tests {
         assert_eq!(batch.packets[0].tv_usec, 1);
         assert_eq!(batch.packets[0].tv_sec, 2);
         assert_eq!(batch.packets[0].ethernet_frame, vec![9]);
+    }
+
+    /// Batch losses are counted in packets, not events: a failed publish of
+    /// a 32-packet batch costs 32, a full-queue drop costs 1.
+    #[test]
+    fn batch_loss_counter_sums_packets_not_events() {
+        let drops = AtomicU64::new(0);
+        assert_eq!(note_batch_loss(&drops, 1), 1);
+        assert_eq!(note_batch_loss(&drops, 32), 33);
+        assert_eq!(drops.load(Ordering::Relaxed), 33);
+    }
+
+    /// The fake-channel pattern for send_packet: a full queue is a counted
+    /// drop, a closed queue (batcher gone) is an error and not a drop.
+    #[test]
+    fn full_queue_drops_are_counted_and_closed_are_not() {
+        let (tx, mut rx) = mpsc::channel::<RawPacket>(1);
+        let drops = Arc::new(AtomicU64::new(0));
+
+        queue_packet(&tx, &drops, (1, 0, vec![1]));
+        assert_eq!(drops.load(Ordering::Relaxed), 0, "queued, not dropped");
+        queue_packet(&tx, &drops, (2, 0, vec![2]));
+        queue_packet(&tx, &drops, (3, 0, vec![3]));
+        assert_eq!(drops.load(Ordering::Relaxed), 2, "both full-queue hits");
+
+        assert_eq!(rx.try_recv().unwrap(), (1, 0, vec![1]));
+        drop(rx);
+        queue_packet(&tx, &drops, (4, 0, vec![4]));
+        assert_eq!(
+            drops.load(Ordering::Relaxed),
+            2,
+            "a closed queue is an error, not a drop"
+        );
     }
 
     /// Live measurement: 50k packets through the scratch broker, one

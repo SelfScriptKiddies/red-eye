@@ -16,6 +16,7 @@ use pnet::packet::tcp::TcpPacket;
 use pnet::packet::udp::UdpPacket;
 use pnet::packet::vlan::VlanPacket;
 use pnet::packet::Packet;
+use tokio::sync::mpsc::error as mpsc_timeout;
 
 use crate::nats::NatsClient;
 use crate::updates::{ExcludedPortsCache, PortsCache, SharedConfig, TransportProto};
@@ -40,10 +41,15 @@ pub struct SnifferHealth {
     capture_source_conflicts: AtomicU64,
 }
 
-/// Capacity of the capture -> NATS queue. When it is full, packets are
-/// dropped (and counted) instead of ever blocking the capture thread:
-/// losing packets is acceptable, stalling capture is not.
+/// Capacity of the capture -> NATS queue. A packet that cannot enter it
+/// within SEND_TIMEOUT is dropped (and counted): losing packets is
+/// acceptable, stalling capture beyond that is not.
 const PACKET_QUEUE_CAPACITY: usize = 4096;
+
+/// How long the capture thread holds a packet waiting for queue space:
+/// absorbs short bursts (parallel transfers) that a bare try_send would
+/// drop whole GRO packets of.
+const SEND_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub type SharedSnifferHealth = Arc<SnifferHealth>;
 
@@ -66,6 +72,11 @@ impl SnifferHealth {
 
     pub fn queue_drops(&self) -> u64 {
         self.queue_drops.load(Ordering::Relaxed)
+    }
+
+    /// Count a capture-queue drop, return the running total for the warn.
+    fn add_queue_drop(&self) -> u64 {
+        self.queue_drops.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     pub fn applied_generation(&self) -> u64 {
@@ -237,11 +248,9 @@ impl SnifferEngine {
         let ports_generation = self.ports_generation.clone();
         let mut restart_rx = self.restart_rx.clone();
         let health = Arc::clone(&self.health);
-        // Bounded async channel: the capture thread only ever try_sends
-        // (drop-with-counter on full), and the consumer awaits recv() so it
-        // never blocks a tokio worker thread. Payloads are raw tuples —
-        // protobuf envelope encoding happens once per BATCH inside the NATS client's
-        // batcher, not per packet in the capture thread.
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        // Bounded async channel: capture waits up to SEND_TIMEOUT for space;
+        // the consumer awaits recv(), the batcher does the per-batch encode.
         let (tx, mut packet_rx) =
             tokio::sync::mpsc::channel::<crate::nats::RawPacket>(PACKET_QUEUE_CAPACITY);
         self.active.store(true, Ordering::SeqCst);
@@ -328,20 +337,20 @@ impl SnifferEngine {
 
                 let packet = (tv_usec as i64, tv_sec, frame.to_vec());
                 let payload_len = packet.2.len();
-                // Never block the capture thread: a full queue means we are
-                // producing faster than NATS can absorb - drop and count.
-                match tx.try_send(packet) {
+                // Hold the packet up to SEND_TIMEOUT to absorb bursts; only
+                // a queue that stays full loses it (counted, one warn each).
+                match send_bounded(runtime.as_ref(), &tx, packet) {
                     Ok(_) => trace!("Packet captured, {} bytes", payload_len),
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                        let dropped = health.queue_drops.fetch_add(1, Ordering::Relaxed) + 1;
-                        if dropped.is_multiple_of(1000) {
-                            warn!(
-                                "Packet queue full, packets dropped so far: {} (last: {} bytes)",
-                                dropped, payload_len
-                            );
-                        }
+                    Err(mpsc_timeout::SendTimeoutError::Timeout(_)) => {
+                        let dropped = health.add_queue_drop();
+                        warn!(
+                            "Packet queue stayed full {} ms, packet dropped ({} so far, {} bytes)",
+                            SEND_TIMEOUT.as_millis(),
+                            dropped,
+                            payload_len
+                        );
                     }
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    Err(mpsc_timeout::SendTimeoutError::Closed(_)) => {
                         warn!("Receiver dropped, stopping capture");
                         break;
                     }
@@ -369,6 +378,23 @@ impl SnifferEngine {
         self.active.store(false, Ordering::SeqCst);
         self.health.set_active(false);
         self.handle.take()?.join().ok()
+    }
+}
+
+/// Bounded enqueue from the capture thread: block that plain thread on the
+/// runtime handle (its documented off-runtime use) for up to SEND_TIMEOUT.
+fn send_bounded(
+    runtime: Option<&tokio::runtime::Handle>,
+    tx: &tokio::sync::mpsc::Sender<crate::nats::RawPacket>,
+    packet: crate::nats::RawPacket,
+) -> Result<(), mpsc_timeout::SendTimeoutError<crate::nats::RawPacket>> {
+    match runtime {
+        Some(rt) => rt.block_on(tx.send_timeout(packet, SEND_TIMEOUT)),
+        // No runtime (started outside tokio): degrade to never-blocking.
+        None => tx.try_send(packet).map_err(|e| match e {
+            mpsc_timeout::TrySendError::Full(p) => mpsc_timeout::SendTimeoutError::Timeout(p),
+            mpsc_timeout::TrySendError::Closed(p) => mpsc_timeout::SendTimeoutError::Closed(p),
+        }),
     }
 }
 
@@ -783,6 +809,102 @@ mod tests {
         assert_eq!(health.queue_drops(), 0);
         health.set_applied_generation(7);
         assert_eq!(health.applied_generation(), 7);
+    }
+
+    #[test]
+    fn queue_drop_counter_returns_the_running_total() {
+        let health = SnifferHealth::default();
+        assert_eq!(health.add_queue_drop(), 1);
+        assert_eq!(health.add_queue_drop(), 2);
+        assert_eq!(health.queue_drops(), 2);
+    }
+
+    /// Bounded send absorbs a burst: once the consumer drains, the held
+    /// packet still lands (a bare try_send would have dropped it).
+    #[test]
+    fn bounded_send_delivers_after_the_consumer_drains() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let sender_handle = rt.handle().clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::nats::RawPacket>(1);
+        rt.block_on(tx.send((1, 0, vec![1]))).unwrap();
+
+        let sender = thread::spawn(move || {
+            send_bounded(Some(&sender_handle), &tx, (2, 0, vec![2]))
+                .expect("wait must end in a successful send");
+        });
+        thread::sleep(Duration::from_millis(30));
+        let got = rt.block_on(async {
+            let first = rx.recv().await.unwrap();
+            let second = rx.recv().await.unwrap();
+            (first, second)
+        });
+        sender.join().unwrap();
+        assert_eq!(got, ((1, 0, vec![1]), (2, 0, vec![2])));
+    }
+
+    /// A queue that stays full for the whole timeout must time out (the
+    /// caller counts a drop) without losing the already-queued packet.
+    #[test]
+    fn bounded_send_times_out_when_the_queue_stays_full() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let sender_handle = rt.handle().clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::nats::RawPacket>(1);
+        rt.block_on(tx.send((1, 0, vec![1]))).unwrap();
+
+        let sender = thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            let outcome = send_bounded(Some(&sender_handle), &tx, (2, 0, vec![2]));
+            (outcome, t0.elapsed())
+        });
+        thread::sleep(Duration::from_millis(30));
+        let (outcome, waited) = sender.join().unwrap();
+        assert!(
+            matches!(outcome, Err(mpsc_timeout::SendTimeoutError::Timeout(_))),
+            "a queue that never drains must yield Timeout, got {:?}",
+            outcome
+        );
+        assert!(
+            waited >= Duration::from_millis(250),
+            "the wait must cover the full timeout, took {:?}",
+            waited
+        );
+        assert_eq!(
+            rt.block_on(rx.recv()).unwrap(),
+            (1, 0, vec![1]),
+            "only the held packet was dropped, not the queued one"
+        );
+    }
+
+    #[test]
+    fn bounded_send_reports_a_closed_channel() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel::<crate::nats::RawPacket>(4);
+        drop(rx);
+        let outcome = send_bounded(Some(rt.handle()), &tx, (1, 0, vec![]));
+        assert!(matches!(
+            outcome,
+            Err(mpsc_timeout::SendTimeoutError::Closed(_))
+        ));
+    }
+
+    #[test]
+    fn bounded_send_without_runtime_degrades_to_try_send() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::nats::RawPacket>(1);
+        send_bounded(None, &tx, (1, 0, vec![1])).expect("open queue accepts");
+        assert!(
+            send_bounded(None, &tx, (2, 0, vec![2])).is_err(),
+            "full queue drops instead of blocking"
+        );
+        assert_eq!(rx.try_recv().unwrap(), (1, 0, vec![1]));
     }
 
     #[test]

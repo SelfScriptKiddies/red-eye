@@ -441,6 +441,15 @@ def case_a10(client, env):
 
 def case_a11(client, env):
     ensure_session(client)
+    notes = []
+    empty = client.call("search_http", {})
+    expect_error(
+        notes,
+        "search_http without filters",
+        empty,
+        -32602,
+        "one of 'header', 'path', 'status' or 'status_class' is required",
+    )
     message = client.call("search_http", {"path": "/"})
     if error_of(message):
         raise Fail("search_http: {}".format(_compact(error_of(message))))
@@ -456,8 +465,56 @@ def case_a11(client, env):
     url = hit.get("url") or ""
     if "streams=" not in url:
         raise Fail("http url {!r} lacks the stream link".format(url))
-    return "path='/': hits={} stream_id={} url={}".format(
-        body.get("hits"), hit.get("stream_id"), url
+    notes.append(
+        "path='/': hits={} stream_id={} url={}".format(
+            body.get("hits"), hit.get("stream_id"), url
+        )
+    )
+    for args, label in (
+        ({"path": "/", "status": 200}, "path+status=200"),
+        ({"status_class": "2xx"}, "status_class=2xx"),
+    ):
+        message = client.call("search_http", args)
+        if error_of(message):
+            raise Fail("search_http {}: {}".format(label, _compact(error_of(message))))
+        body = payload_of(message)
+        rows = body.get("items") or []
+        bad = [
+            row.get("status_code")
+            for row in rows
+            if not isinstance(row.get("status_code"), int)
+            or not 200 <= row.get("status_code") <= 299
+        ]
+        if bad:
+            raise Fail("{}: non-2xx status codes {}".format(label, bad[:5]))
+        notes.append("{}: hits={} all 2xx".format(label, body.get("hits")))
+    return "; ".join(notes)
+
+
+def case_a14(client, env):
+    ensure_session(client)
+    row = need_row(client)
+    message = client.call("get_stream_summary", {"stream_id": row.get("id")})
+    if error_of(message):
+        raise Fail("get_stream_summary: {}".format(_compact(error_of(message))))
+    segment = payload_of(message).get("segment")
+    if not isinstance(segment, dict):
+        raise Fail("no segment object in the summary")
+    missing = [
+        key
+        for key in ("segment_index", "segment_count", "next_segment_id", "prev_segment_id")
+        if key not in segment
+    ]
+    if missing:
+        raise Fail("segment lacks: {}".format(",".join(missing)))
+    count = segment.get("segment_count")
+    if not isinstance(count, int) or count < 1:
+        raise Fail("segment_count {!r} is not an integer >= 1".format(count))
+    return "segment_index={} segment_count={} next={} prev={}".format(
+        segment.get("segment_index"),
+        count,
+        segment.get("next_segment_id"),
+        segment.get("prev_segment_id"),
     )
 
 
@@ -1179,6 +1236,7 @@ CASES = [
     Case("A11", "A", True, case_a11),
     Case("A12", "A", True, case_a12),
     Case("A13", "A", True, case_a13),
+    Case("A14", "A", True, case_a14),
     Case("B1", "B", True, case_b1),
     Case("B2", "B", True, case_b2),
     Case("B3", "B", True, case_b3),

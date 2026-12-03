@@ -48,17 +48,29 @@ impl L7Service {
         self.repository.get_grpc_messages_by_stream(stream_id).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn search_http_messages(
         &self,
         header: Option<&str>,
         path: Option<&str>,
+        status: Option<i16>,
+        status_class: Option<i16>,
         service_name: Option<&str>,
         start: i64,
         end: i64,
         limit: i64,
     ) -> Result<(Vec<super::l7_dto::HttpMessageHit>, i64), Error> {
         self.repository
-            .search_http_messages(header, path, service_name, start, end, limit)
+            .search_http_messages(
+                header,
+                path,
+                status,
+                status_class,
+                service_name,
+                start,
+                end,
+                limit,
+            )
             .await
     }
 
