@@ -1,0 +1,114 @@
+.text-search {
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--re-bg-deep);
+    background: var(--re-bg-card);
+}
+
+.text-search-controls {
+    display: flex;
+    gap: 8px;
+}
+
+.text-search-input {
+    flex: 1;
+    min-width: 0;
+    padding: 6px 10px;
+    background: var(--re-bg-input);
+    color: var(--re-text);
+    border: 1px solid var(--re-bg-deep);
+    border-radius: 6px;
+    font-size: 13px;
+}
+
+.text-search-input:focus {
+    outline: none;
+    border-color: var(--re-accent);
+}
+
+.text-search-btn {
+    padding: 6px 14px;
+    background: var(--re-accent-soft);
+    color: var(--re-text);
+    border: 1px solid var(--re-accent);
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 13px;
+    white-space: nowrap;
+}
+
+.text-search-btn:hover {
+    background: var(--re-accent);
+}
+
+.text-search-note {
+    margin-top: 6px;
+    font-size: 12px;
+    color: var(--re-text-muted);
+}
+
+.text-search-error {
+    color: var(--re-error);
+}
+
+.text-search-results {
+    margin-top: 6px;
+}
+
+.text-search-count {
+    font-size: 12px;
+    color: var(--re-text-secondary);
+}
+
+.text-search-more {
+    color: var(--re-text-muted);
+}
+
+.text-search-empty {
+    padding: 8px 0;
+    font-size: 12px;
+    color: var(--re-text-muted);
+}
+
+.text-search-hit {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    padding: 4px 0;
+    border-top: 1px solid var(--re-bg-deep);
+    font-size: 12px;
+}
+
+.text-search-service {
+    color: var(--re-text-secondary);
+    white-space: nowrap;
+}
+
+.text-search-time {
+    color: var(--re-text-dim);
+    white-space: nowrap;
+    font-family: 'JetBrains Mono Variable', monospace;
+}
+
+.text-search-snippet {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--re-text);
+}
+
+.text-search-snippet mark {
+    background: var(--re-accent-soft);
+    color: var(--re-text);
+    padding: 0 1px;
+}
+
+.text-search-open {
+    color: var(--re-accent);
+    white-space: nowrap;
+}
+
+.text-search-open:hover {
+    color: var(--re-accent-hover);
+}

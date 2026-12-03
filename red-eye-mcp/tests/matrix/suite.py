@@ -26,6 +26,10 @@ READ_ONLY_TOOLS = [
     "list_services",
     "list_agents",
     "search_streams",
+    "search_text",
+    "search_http",
+    "search_grpc",
+    "list_tags",
     "get_stream_summary",
     "get_stream_messages",
     "get_packet",
@@ -400,6 +404,121 @@ def case_a9(client, env):
     if offenders:
         raise Fail("suspicious keys: {}".format(",".join(sorted(set(offenders)))))
     return "keys db,health_state,p95_ms,mode present; mode={}; suspicious keys: none".format(mode)
+
+
+def case_a10(client, env):
+    ensure_session(client)
+    notes = []
+    short = client.call("search_text", {"q": "ab"})
+    expect_error(notes, "two-character q", short, -32602, "pattern must be 3 to 128 ascii")
+    wide = client.call("search_text", {"q": "flag", "from_secs": 361, "to_secs": 0})
+    expect_error(notes, "six-minute window", wide, -32602, "window wider than five minutes")
+
+    message = client.call("search_text", {"q": "HTTP/1.1"})
+    if error_of(message):
+        raise Fail("search_text: {}".format(_compact(error_of(message))))
+    body = payload_of(message)
+    items = body.get("items")
+    if not isinstance(items, list):
+        raise Fail("answer carries no items array: {}".format(_compact(body)))
+    if not items or not body.get("hits"):
+        raise Skip("no checker HTTP traffic in the window matched 'HTTP/1.1'")
+    hit = items[0]
+    for key in ("packet_id", "stream_id", "service_name", "timestamp", "snippet"):
+        if key not in hit:
+            raise Fail("hit without {}: {}".format(key, _compact(hit)))
+    url = hit.get("url") or ""
+    if "streams=" not in url or "packet=" not in url:
+        raise Fail("url {!r} is not a packets link".format(url))
+    notes.append(
+        "q='HTTP/1.1': hits={} snippet={!r}".format(
+            body.get("hits"), (hit.get("snippet") or "")[:60]
+        )
+    )
+    notes.append("url={}".format(url))
+    return "; ".join(notes)
+
+
+def case_a11(client, env):
+    ensure_session(client)
+    message = client.call("search_http", {"path": "/"})
+    if error_of(message):
+        raise Fail("search_http: {}".format(_compact(error_of(message))))
+    body = payload_of(message)
+    items = body.get("items")
+    if not isinstance(items, list):
+        raise Fail("answer carries no items array: {}".format(_compact(body)))
+    if not items:
+        raise Skip("no parsed HTTP traffic matched path '/' in the window")
+    hit = items[0]
+    if hit.get("stream_id") is None:
+        raise Fail("http hit without stream_id: {}".format(_compact(hit)))
+    url = hit.get("url") or ""
+    if "streams=" not in url:
+        raise Fail("http url {!r} lacks the stream link".format(url))
+    return "path='/': hits={} stream_id={} url={}".format(
+        body.get("hits"), hit.get("stream_id"), url
+    )
+
+
+def case_a12(client, env):
+    ensure_session(client)
+    message = client.call("search_grpc", {"method": "/"})
+    if error_of(message):
+        raise Fail("search_grpc: {}".format(_compact(error_of(message))))
+    body = payload_of(message)
+    items = body.get("items")
+    if not isinstance(items, list):
+        raise Fail("answer carries no items array: {}".format(_compact(body)))
+    if not items:
+        raise Skip("the stand carries no gRPC traffic in the window")
+    hit = items[0]
+    if hit.get("stream_id") is None or not hit.get("method"):
+        raise Fail("grpc hit without stream_id/method: {}".format(_compact(hit)))
+    url = hit.get("url") or ""
+    if "streams=" not in url:
+        raise Fail("grpc url {!r} lacks the stream link".format(url))
+    return "method='/': hits={} method={} stream_id={}".format(
+        body.get("hits"), hit.get("method"), hit.get("stream_id")
+    )
+
+
+def case_a13(client, env):
+    ensure_session(client)
+    notes = []
+    message = client.call("list_tags", {})
+    if error_of(message):
+        raise Fail("list_tags: {}".format(_compact(error_of(message))))
+    tags = payload_of(message)
+    if not isinstance(tags, list):
+        raise Fail("list_tags returned {}".format(type(tags).__name__))
+    notes.append("list_tags: {} definitions".format(len(tags)))
+    if not tags:
+        raise Skip("no tag definitions exist")
+    tag = tags[0]
+    for key in ("id", "name", "template_type", "action"):
+        if key not in tag:
+            raise Fail("tag without {}: {}".format(key, _compact(tag)))
+    name = tag.get("name")
+    message = client.call("search_streams", {"tag_name": name, "limit": 10})
+    if error_of(message):
+        raise Fail("search_streams tag_name: {}".format(_compact(error_of(message))))
+    rows = payload_of(message)
+    if not isinstance(rows, list):
+        raise Fail("search_streams returned {}".format(type(rows).__name__))
+    checked = 0
+    for row in rows[:5]:
+        stream_tags = payload_of(
+            client.call("get_stream_tags", {"stream_id": row.get("id")})
+        )
+        names = [t.get("name") for t in (stream_tags or [])]
+        if name not in names:
+            raise Fail("stream {} lacks tag {!r}: {}".format(row.get("id"), name, names))
+        checked += 1
+    notes.append(
+        "tag_name={!r}: {} rows, {} cross-checked".format(name, len(rows), checked)
+    )
+    return "; ".join(notes)
 
 
 # ----- B. authorization
@@ -1056,6 +1175,10 @@ CASES = [
     Case("A7", "A", True, case_a7),
     Case("A8", "A", True, case_a8),
     Case("A9", "A", True, case_a9),
+    Case("A10", "A", True, case_a10),
+    Case("A11", "A", True, case_a11),
+    Case("A12", "A", True, case_a12),
+    Case("A13", "A", True, case_a13),
     Case("B1", "B", True, case_b1),
     Case("B2", "B", True, case_b2),
     Case("B3", "B", True, case_b3),

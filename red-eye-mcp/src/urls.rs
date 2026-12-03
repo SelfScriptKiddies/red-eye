@@ -204,6 +204,30 @@ pub fn decorate(tool: &str, value: &mut Value, public_url: Option<&str>) {
                 }
             }
         }
+        // Search hits point at the packet when the row carries one, so
+        // the operator lands on the payload, not the stream list.
+        "search_text" | "search_http" => {
+            if let Some(rows) = value.get_mut("items").and_then(|v| v.as_array_mut()) {
+                for row in rows.iter_mut() {
+                    let stream_id = row.get("stream_id").and_then(|v| v.as_i64());
+                    let packet_id = row.get("packet_id").and_then(|v| v.as_i64());
+                    let link = match (stream_id, packet_id) {
+                        (Some(s), Some(p)) => packet_url(public_url, s, p),
+                        (Some(s), None) => stream_url(public_url, s),
+                        _ => None,
+                    };
+                    insert_url(row, link);
+                }
+            }
+        }
+        "search_grpc" => {
+            if let Some(rows) = value.get_mut("items").and_then(|v| v.as_array_mut()) {
+                for row in rows.iter_mut() {
+                    let id = row.get("stream_id").and_then(|v| v.as_i64());
+                    put_stream_url(row, id, public_url);
+                }
+            }
+        }
         "list_related_streams" | "get_selected_streams" => {
             if let Some(rows) = value.get_mut("streams").and_then(|v| v.as_array_mut()) {
                 for row in rows.iter_mut() {
@@ -551,6 +575,48 @@ mod tests {
         let mut bare = json!([{"id": 7}]);
         decorate("search_streams", &mut bare, None);
         assert!(bare[0].get("url").is_none(), "no public url, no link");
+    }
+
+    #[test]
+    fn decorate_links_search_hits_to_their_packet() {
+        let mut text = json!({"hits": 1, "items": [
+            {"packet_id": 99, "stream_id": 7, "snippet": "flag"},
+            {"packet_id": 100, "stream_id": 8, "snippet": "x"}
+        ]});
+        decorate("search_text", &mut text, Some(ORIGIN));
+        assert_eq!(
+            text["items"][0]["url"],
+            json!("https://red-eye.example.com/packets?streams=7&packet=99")
+        );
+        assert_eq!(
+            text["items"][1]["url"],
+            json!("https://red-eye.example.com/packets?streams=8&packet=100")
+        );
+
+        let mut http = json!({"hits": 1, "items": [
+            {"message_id": 5, "stream_id": 7, "packet_id": 99}
+        ]});
+        decorate("search_http", &mut http, Some(ORIGIN));
+        assert_eq!(
+            http["items"][0]["url"],
+            json!("https://red-eye.example.com/packets?streams=7&packet=99")
+        );
+
+        let mut grpc = json!({"hits": 1, "items": [
+            {"message_id": 6, "stream_id": 9}
+        ]});
+        decorate("search_grpc", &mut grpc, Some(ORIGIN));
+        assert_eq!(
+            grpc["items"][0]["url"],
+            json!("https://red-eye.example.com/packets?streams=9")
+        );
+
+        let mut no_url = json!({"hits": 0, "items": [{"packet_id": 1, "stream_id": 2}]});
+        decorate("search_text", &mut no_url, None);
+        assert!(
+            no_url["items"][0].get("url").is_none(),
+            "no public url, no link"
+        );
     }
 
     #[tokio::test]

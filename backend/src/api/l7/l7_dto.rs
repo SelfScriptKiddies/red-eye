@@ -49,22 +49,34 @@ pub struct HttpMessageFull {
     pub headers: serde_json::Value,
 }
 
-/// Search query for headers. `service_id`/`agent_id` scope the search to
-/// one service and optionally one capturing agent; `match_mode` selects
-/// exact (case-sensitive) value comparison over the legacy auto mode.
-#[derive(Debug, Deserialize, ToSchema, utoipa::IntoParams)]
-pub struct HeaderSearchQuery {
-    pub name: String,
-    #[serde(default)]
-    pub value: Option<String>,
-    #[serde(default)]
-    pub service_id: Option<i64>,
-    #[serde(default)]
-    pub agent_id: Option<String>,
-    #[serde(default)]
-    pub match_mode: Option<String>,
-    #[serde(default = "default_limit")]
-    pub limit: i64,
+/// One HTTP message hit of the bounded message search: identity and
+/// envelope only, never headers or body material.
+#[derive(Debug, sqlx::FromRow)]
+pub struct HttpMessageHit {
+    pub message_id: i64,
+    pub stream_id: i64,
+    pub packet_id: i64,
+    pub timestamp: i64,
+    pub is_request: bool,
+    pub method: Option<String>,
+    pub path: Option<String>,
+    pub status_code: Option<i16>,
+    pub hits: i64,
+}
+
+/// One gRPC message hit of the bounded message search. `grpc_service` is
+/// the gRPC service name from the wire, distinct from the monitored
+/// service the query filters by.
+#[derive(Debug, sqlx::FromRow)]
+pub struct GrpcMessageHit {
+    pub message_id: i64,
+    pub stream_id: i64,
+    pub http_message_id: i64,
+    pub timestamp: i64,
+    pub is_request: bool,
+    pub grpc_service: Option<String>,
+    pub method: Option<String>,
+    pub hits: i64,
 }
 
 /// Optional scope for the multi-header POST endpoint (query parameters,
@@ -77,10 +89,6 @@ pub struct HeaderSearchScope {
     pub agent_id: Option<String>,
     #[serde(default)]
     pub match_mode: Option<String>,
-}
-
-fn default_limit() -> i64 {
-    100
 }
 
 /// Search result

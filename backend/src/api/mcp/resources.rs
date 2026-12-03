@@ -85,6 +85,8 @@ pub struct StreamsQuery {
     limit: Option<i64>,
     cursor_time: Option<i64>,
     cursor_id: Option<i64>,
+    /// Exact tag name (see GET /mcp/tags).
+    tag_name: Option<String>,
 }
 
 /// GET /api/mcp/streams: keyset pagination over the same ordering the UI
@@ -138,6 +140,11 @@ async fn list_streams(
             " AND EXISTS (SELECT 1 FROM stream_tag st JOIN tag_name tn ON tn.name = st.tag_name \
              WHERE st.stream_id = s.id AND tn.id = {n}::bigint)",
             q.tag_id.is_some(),
+        ),
+        (
+            " AND EXISTS (SELECT 1 FROM stream_tag st \
+             WHERE st.stream_id = s.id AND st.tag_name = {n}::text)",
+            q.tag_name.is_some(),
         ),
     ] {
         if present {
@@ -206,8 +213,11 @@ async fn list_streams(
     if let Some(v) = q.to_secs {
         query = query.bind(v);
     }
-    if let Some(v) = q.tag_id {
+    if let Some(v) = &q.tag_id {
         query = query.bind(v);
+    }
+    if let Some(v) = &q.tag_name {
+        query = query.bind(v.clone());
     }
     match query.bind(limit).fetch_all(pool.get_ref()).await {
         Ok(rows) => HttpResponse::Ok().json(
@@ -796,6 +806,30 @@ async fn soc_result(
     }
 }
 
+/// GET /api/mcp/tags: the tag definitions an operator can filter by,
+/// projected to the fields a tool caller needs.
+#[get("/mcp/tags")]
+async fn list_tags(pool: web::Data<PgPool>, req: HttpRequest) -> impl Responder {
+    if let Err(r) = guard(pool.get_ref(), &req).await {
+        return r;
+    }
+    match sqlx::query_as::<_, (i64, String, String, String)>(
+        "SELECT id, name, template_type, action FROM tag_name ORDER BY name LIMIT 200",
+    )
+    .fetch_all(pool.get_ref())
+    .await
+    {
+        Ok(rows) => HttpResponse::Ok().json(
+            rows.into_iter()
+                .map(|(id, name, template_type, action)| {
+                    json!({"id": id, "name": name, "template_type": template_type, "action": action})
+                })
+                .collect::<Vec<_>>(),
+        ),
+        Err(e) => crate::api::sqlx_error_response(&e),
+    }
+}
+
 /// GET /api/mcp/health: operator-safe status without secrets.
 #[get("/mcp/health")]
 async fn component_health(
@@ -817,6 +851,7 @@ pub fn config(cfg: &mut web::ServiceConfig) {
     cfg.service(list_services)
         .service(list_agents)
         .service(list_streams)
+        .service(list_tags)
         .service(stream_summary)
         .service(stream_messages)
         .service(get_packet)

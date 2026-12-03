@@ -28,32 +28,6 @@ impl L7Service {
         self.repository.get_headers_by_message(message_id).await
     }
 
-    pub async fn search_by_header(
-        &self,
-        name: &str,
-        value: Option<&str>,
-        limit: i64,
-        service_id: Option<i64>,
-        agent_id: Option<&str>,
-        match_mode: HeaderMatchMode,
-    ) -> Result<(Vec<i64>, i64), Error> {
-        let stream_ids = if name == "_path" {
-            self.repository
-                .search_streams_by_path(value.unwrap_or(""), limit)
-                .await?
-        } else if name == "_ip" {
-            self.repository
-                .search_streams_by_ip(value.unwrap_or(""), limit)
-                .await?
-        } else {
-            self.repository
-                .search_streams_by_header(name, value, limit, service_id, agent_id, match_mode)
-                .await?
-        };
-        let total = stream_ids.len() as i64;
-        Ok((stream_ids, total))
-    }
-
     pub async fn search_by_headers(
         &self,
         filters: &[(String, Option<String>)],
@@ -72,5 +46,33 @@ impl L7Service {
         stream_id: i64,
     ) -> Result<Vec<super::l7_dto::GrpcMessage>, Error> {
         self.repository.get_grpc_messages_by_stream(stream_id).await
+    }
+
+    pub async fn search_http_messages(
+        &self,
+        header: Option<&str>,
+        path: Option<&str>,
+        service_name: Option<&str>,
+        start: i64,
+        end: i64,
+        limit: i64,
+    ) -> Result<(Vec<super::l7_dto::HttpMessageHit>, i64), Error> {
+        self.repository
+            .search_http_messages(header, path, service_name, start, end, limit)
+            .await
+    }
+
+    pub async fn search_grpc_messages(
+        &self,
+        method: Option<&str>,
+        message: Option<&str>,
+        service_name: Option<&str>,
+        start: i64,
+        end: i64,
+        limit: i64,
+    ) -> Result<(Vec<super::l7_dto::GrpcMessageHit>, i64), Error> {
+        self.repository
+            .search_grpc_messages(method, message, service_name, start, end, limit)
+            .await
     }
 }
