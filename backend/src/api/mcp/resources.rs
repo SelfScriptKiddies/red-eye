@@ -58,18 +58,19 @@ async fn list_agents(
         return r;
     }
     let agents = agent_service.list_agents().await;
-    HttpResponse::Ok().json(
-        agents
-            .iter()
-            .map(|a| {
-                json!({
-                    "agent_id": a.agent_id,
-                    "online": a.online,
-                    "machine_ip": a.machine_ip,
-                })
-            })
-            .collect::<Vec<_>>(),
-    )
+    HttpResponse::Ok().json(agents.iter().map(agent_view).collect::<Vec<_>>())
+}
+
+/// Projection for the MCP list_agents answer. The drop counters are the
+/// agent's capture loss signal: when they grow, the capture lost packets.
+fn agent_view(a: &crate::api::agent::agent_dto::AgentInfo) -> serde_json::Value {
+    json!({
+        "agent_id": a.agent_id,
+        "online": a.online,
+        "machine_ip": a.machine_ip,
+        "sniffer_queue_drops": a.sniffer_queue_drops,
+        "batcher_queue_drops": a.batcher_queue_drops,
+    })
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -1053,6 +1054,39 @@ async fn guard(pool: &PgPool, req: &HttpRequest) -> Result<(), HttpResponse> {
 mod tests {
     use super::*;
     use actix_web::HttpMessage;
+
+    /// The MCP list_agents projection must carry the agent's capture drop
+    /// counters (null when an older agent did not report them).
+    #[test]
+    fn mcp_agent_view_carries_the_drop_counters() {
+        let base = serde_json::json!({
+            "agent_id": "agent-1",
+            "uptime_secs": 60,
+            "sniffer_active": true,
+            "harpoon_rules": [],
+            "timestamp_ms": 1_791_464_509_000u64,
+        });
+        let old: crate::api::agent::agent_dto::AgentInfo =
+            serde_json::from_value(base.clone()).unwrap();
+        let view = agent_view(&old);
+        assert_eq!(view["agent_id"], "agent-1");
+        assert_eq!(view["sniffer_queue_drops"], serde_json::Value::Null);
+        assert_eq!(view["batcher_queue_drops"], serde_json::Value::Null);
+
+        let reporting: crate::api::agent::agent_dto::AgentInfo = serde_json::from_value(json!({
+            "agent_id": "agent-1",
+            "uptime_secs": 60,
+            "sniffer_active": true,
+            "harpoon_rules": [],
+            "sniffer_queue_drops": 41,
+            "batcher_queue_drops": 3200,
+            "timestamp_ms": 1_791_464_509_000u64,
+        }))
+        .unwrap();
+        let view = agent_view(&reporting);
+        assert_eq!(view["sniffer_queue_drops"], 41);
+        assert_eq!(view["batcher_queue_drops"], 3200);
+    }
 
     #[test]
     fn text_preview_replaces_control_bytes() {

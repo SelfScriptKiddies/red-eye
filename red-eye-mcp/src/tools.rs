@@ -48,7 +48,7 @@ pub fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "list_agents",
-            description: "List capture agents with online state and machine IP.",
+            description: "List capture agents with online state and machine IP. sniffer_queue_drops and batcher_queue_drops are packet drops at the agent: when they grow, the capture lost packets.",
             class: ToolClass::ReadOnly,
             schema: json!({"type": "object", "properties": {}}),
         },
@@ -959,6 +959,24 @@ mod tests {
     fn limit_bounds_stay_in_schema_sync() {
         assert_eq!(TOOL_LIST_LIMIT_MAX, 100);
         assert!(catalog().iter().all(|t| t.schema.to_string().len() < 4096));
+    }
+
+    /// The agent drop counters must be advertised where the MCP consumer
+    /// reads tool contracts: the list_agents description.
+    #[test]
+    fn list_agents_description_warns_about_capture_drops() {
+        let def = catalog()
+            .into_iter()
+            .find(|t| t.name == "list_agents")
+            .expect("list_agents in catalog");
+        assert!(
+            def.description
+                .contains("packet drops at the agent: when they grow, the capture lost packets"),
+            "description must explain the drop counters, got: {}",
+            def.description
+        );
+        assert!(def.description.contains("sniffer_queue_drops"));
+        assert!(def.description.contains("batcher_queue_drops"));
     }
 
     #[test]

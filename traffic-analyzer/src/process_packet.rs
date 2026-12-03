@@ -311,6 +311,7 @@ impl PacketProcessor {
                         service_id,
                         packet.timestamp_seconds as i64,
                         Some(agent_id),
+                        None,
                     )
                     .await
                     .map_err(|e| Error::other(format!("Stream creation failed: {:?}", e)))?;
@@ -332,6 +333,12 @@ impl PacketProcessor {
         }
 
         Ok(stream_id)
+    }
+
+    /// The row a plain SYN's fresh stream continues: the one this SYN just
+    /// retired from the tuple cache (burst race: payload may run pre-SYN).
+    fn syn_continuation(retired: Option<usize>) -> Option<usize> {
+        retired
     }
 
     /// Open a new stream for a plain SYN on (possibly reused) tuple:
@@ -368,9 +375,10 @@ impl PacketProcessor {
             return Ok(cached.expect("syn retransmission implies a cached stream"));
         }
 
-        // Retire the old connection on this tuple: drop the cache entry and
-        // queue active=false for the deferred batch flush.
-        if let Some(old_id) = self.cache.streams.remove_by_key(&key) {
+        // Retire the old connection on this tuple (deferred active=false
+        // flush); the fresh row links to it, keeping the early packets there.
+        let retired = self.cache.streams.remove_by_key(&key);
+        if let Some(old_id) = retired {
             self.cache.mark_stream_closed(old_id);
             self.cache.clear_stream_packets(old_id);
         }
@@ -387,6 +395,7 @@ impl PacketProcessor {
                 service_id,
                 packet.timestamp_seconds as i64,
                 Some(agent_id),
+                Self::syn_continuation(retired),
             )
             .await
             .map_err(|e| {
@@ -1067,5 +1076,14 @@ mod tests {
             false, false, false
         ));
         assert!(!PacketProcessor::should_start_new_stream(false, true, true));
+    }
+
+    #[test]
+    fn syn_continuation_links_only_a_retired_row() {
+        // A retired row becomes the fresh row's continuation_of; no retired
+        // row means a fresh connection with no predecessor. The newer row
+        // always points at the older one (rotate_star_segment convention).
+        assert_eq!(PacketProcessor::syn_continuation(Some(41)), Some(41));
+        assert_eq!(PacketProcessor::syn_continuation(None), None);
     }
 }

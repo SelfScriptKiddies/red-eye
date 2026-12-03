@@ -211,6 +211,9 @@ impl DB {
         }
     }
 
+    /// `continuation_of` is the row the new one continues (newer points at
+    /// the older, like rotate_star_segment); None = a fresh connection.
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_stream(
         &self,
         src_ip: &str,
@@ -222,6 +225,7 @@ impl DB {
         service_id: usize,
         first_packet_time: i64,
         agent_id: Option<&str>,
+        continuation_of: Option<usize>,
     ) -> Result<usize, Error> {
         let protocol_str: &'static str = protocol.into();
         let _ip_version_str: &'static str = ip_version.into();
@@ -236,8 +240,11 @@ impl DB {
             .parse()
             .map_err(|e| std::io::Error::other(format!("invalid dst_ip '{}': {}", dst_ip, e)))?;
 
+        let continuation_of = continuation_of.map(|id| id as i64);
+        // The subquery inside COALESCE reads the linked row's segment_index
+        // in the same statement, so a link never needs a second round trip.
         sqlx::query(
-            "INSERT INTO stream (src_ip, src_port, dst_ip, dst_port, protocol, active, service_id, first_packet_time, agent_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id"
+            "INSERT INTO stream (src_ip, src_port, dst_ip, dst_port, protocol, active, service_id, first_packet_time, agent_id, continuation_of, segment_index) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE((SELECT segment_index FROM stream WHERE id = $10), 0) + 1) RETURNING id"
         )
         .bind(src_ip_addr)
         .bind(src_port as i32)
@@ -248,6 +255,7 @@ impl DB {
         .bind(service_id as i64)
         .bind(first_packet_time)
         .bind(agent_id)
+        .bind(continuation_of)
         .fetch_one(&self.pgpool)
         .await.map(|row| row.get::<i64, _>("id") as usize)
     }
@@ -1438,6 +1446,74 @@ mod tests {
             .await
             .expect("scratch PG reachable");
         Some(DB::new(pool))
+    }
+
+    /// Live: create_stream with a continuation carries that row's id and
+    /// its segment_index + 1 (newer points at the older); a fresh row stays
+    /// NULL/1. Run with:
+    /// `DATABASE_TEST_URL=postgres://scratch:scratch@127.0.0.1:5599/scratch \
+    ///  cargo test -p traffic-analyzer create_stream_continuation -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "requires scratch PG (DATABASE_TEST_URL, Red Eye schema applied)"]
+    async fn create_stream_continuation_links_segments_live() {
+        let Some(db) = test_db().await else {
+            eprintln!("DATABASE_TEST_URL not set, skipping");
+            return;
+        };
+        let first = db
+            .create_stream(
+                "10.220.0.1",
+                44_000,
+                "10.220.0.9",
+                80,
+                &Protocol::TCP,
+                &IpVersion::IPv4,
+                1,
+                1_700_000_000,
+                Some("continuation-test-agent"),
+                None,
+            )
+            .await
+            .expect("fresh stream ok");
+        let second = db
+            .create_stream(
+                "10.220.0.1",
+                44_000,
+                "10.220.0.9",
+                80,
+                &Protocol::TCP,
+                &IpVersion::IPv4,
+                1,
+                1_700_000_001,
+                Some("continuation-test-agent"),
+                Some(first),
+            )
+            .await
+            .expect("linked stream ok");
+
+        let (cont, index): (Option<i64>, i32) =
+            sqlx::query_as("SELECT continuation_of, segment_index FROM stream WHERE id = $1")
+                .bind(first as i64)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(cont, None, "fresh row has no predecessor");
+        assert_eq!(index, 1, "fresh row starts the chain at 1");
+
+        let (cont, index): (Option<i64>, i32) =
+            sqlx::query_as("SELECT continuation_of, segment_index FROM stream WHERE id = $1")
+                .bind(second as i64)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(cont, Some(first as i64), "newer row points at the older");
+        assert_eq!(index, 2, "index continues the linked row's chain");
+
+        sqlx::query("DELETE FROM stream WHERE id = ANY($1)")
+            .bind(vec![first as i64, second as i64])
+            .execute(db.pool())
+            .await
+            .expect("cleanup ok");
     }
 
     /// Live COPY round-trip: every byte value (incl. \n \t \ \ .), then
