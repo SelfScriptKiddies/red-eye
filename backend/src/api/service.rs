@@ -61,6 +61,11 @@ fn validate_update(existing: Service, transfer: &ServiceTransfer) -> Result<Serv
     if transfer.is_global.is_none() {
         service.is_global = existing.is_global;
     }
+    // The create default (parse) must not flip a stored opt-out when an
+    // update omits the flag.
+    if transfer.http_parse.is_none() {
+        service.http_parse = existing.http_parse;
+    }
     Ok(service)
 }
 
@@ -318,5 +323,16 @@ mod tests {
         let updated = validate_update(existing, &payload).unwrap();
         assert_eq!(updated.protocol, "TCP");
         assert!(updated.is_global);
+    }
+
+    #[test]
+    fn update_without_the_field_keeps_the_stored_value() {
+        let mut stored = existing("TCP", true);
+        stored.http_parse = true;
+        let updated = validate_update(stored, &transfer(Some("TCP"), 53, "dns")).unwrap();
+        assert!(updated.http_parse, "omitted keeps a stored true");
+
+        let updated = validate_update(existing("UDP", false), &transfer(None, 53, "dns")).unwrap();
+        assert!(!updated.http_parse, "omitted keeps a stored false");
     }
 }
