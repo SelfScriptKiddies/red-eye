@@ -13,7 +13,9 @@ use harpoon_core::types::endpoint::{Endpoint, Protocol};
 use harpoon_core::types::filter::Filter;
 #[cfg(test)]
 use harpoon_core::types::filter::{Direction, FilterAction, FilterKind};
-use harpoon_core::types::rule::{DuplicateTarget, Rule, TlsConfig, TlsMode, UdpSourceMode};
+use harpoon_core::types::rule::{
+    DuplicateTarget, Rule, TlsConfig, TlsMode, UdpSourceMode, UpstreamTrust,
+};
 use harpoon_core::CoreConfig;
 
 use crate::nftables::{NftablesManager, RedirectRule};
@@ -69,6 +71,10 @@ impl ProxyRuleSpec {
                 mode,
                 ca_cert_path: tls_certs.ca_cert_path.clone(),
                 ca_key_path: tls_certs.ca_key_path.clone(),
+                // The proxy fronts a service on this host: it ships with a
+                // self-signed or private certificate, and without trust the
+                // service is unreachable through the proxy.
+                upstream_trust: UpstreamTrust::AnyCertificate,
             })
         });
 

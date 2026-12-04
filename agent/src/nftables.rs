@@ -18,6 +18,31 @@ fn validate_ip(ip: &str) -> Result<()> {
     Ok(())
 }
 
+/// Match expression of a ban. An `inet` table needs the family prefix:
+/// `ip saddr` never matches an IPv6 packet.
+fn ban_match(ip: &str) -> Result<String> {
+    use std::net::IpAddr;
+    let bare = ip.trim().split('/').next().unwrap_or(ip.trim());
+    let family = match bare.parse::<IpAddr>() {
+        Ok(IpAddr::V4(_)) => "ip",
+        Ok(IpAddr::V6(_)) => "ip6",
+        Err(_) => bail!("Invalid IP address: {}", ip),
+    };
+    Ok(format!("{} saddr {}", family, ip.trim()))
+}
+
+/// Delete the table a killed predecessor left behind: its redirect sends
+/// service traffic to a dead port until protection is installed again.
+pub fn purge_stale_table() {
+    match run_nft(&format!("delete table inet {}", TABLE_NAME)) {
+        Ok(_) => warn!(
+            "Deleted nftables table '{}' left behind by a previous run",
+            TABLE_NAME
+        ),
+        Err(e) => debug!("No nftables table to purge: {}", e),
+    }
+}
+
 /// True when the `nft` binary exists and runs (probed once, cached). The
 /// heartbeat reports it so the UI can explain why proxy/ban buttons fail
 /// on hosts without nftables instead of failing silently.
@@ -63,15 +88,13 @@ impl NftablesManager {
 
     /// Replace all redirect rules with a new set.
     pub fn apply_rules(&mut self, rules: Vec<RedirectRule>) -> Result<()> {
-        self.ensure_table()?;
-        self.flush_chain()?;
-
-        for rule in &rules {
-            self.add_redirect_rule(rule)?;
-        }
-
-        info!("Applied {} nftables redirect rules", rules.len());
+        let previous = self.rules.clone();
         self.rules = rules;
+        if let Err(e) = self.ensure_table().and_then(|()| self.rewrite_chain()) {
+            self.rules = previous;
+            return Err(e);
+        }
+        info!("Applied {} nftables redirect rules", self.rules.len());
         Ok(())
     }
 
@@ -93,19 +116,9 @@ impl NftablesManager {
                 );
                 return Ok(());
             }
-            // Different target — remove old, add new
             self.rules.remove(existing);
-            self.flush_chain()?;
-            for r in &self.rules.clone() {
-                self.add_redirect_rule(r)?;
-            }
-            // Re-add ban rules after flush
-            for ip in &self.banned_ips.clone() {
-                let _ = run_nft(&format!(
-                    "add rule inet {} {} ip saddr {} drop",
-                    TABLE_NAME, CHAIN_NAME, ip
-                ));
-            }
+            self.rules.push(rule);
+            return self.rewrite_chain();
         }
 
         self.ensure_table()?;
@@ -124,13 +137,10 @@ impl NftablesManager {
         let had_rules = self.rules.len();
         self.rules
             .retain(|r| !(r.original_port == original_port && r.protocol == protocol));
-
+        // Rewritten even when the bookkeeping did not change: a rule that
+        // reached the kernel by another path goes away too.
+        self.rewrite_chain()?;
         if self.rules.len() < had_rules {
-            // Re-apply all remaining rules (flush + re-add)
-            self.flush_chain()?;
-            for rule in &self.rules.clone() {
-                self.add_redirect_rule(rule)?;
-            }
             info!(
                 "Removed nftables redirect for {} port {}",
                 protocol, original_port
@@ -142,15 +152,19 @@ impl NftablesManager {
     /// Ban an IP address (drop all traffic from it).
     pub fn ban_ip(&mut self, ip: &str) -> Result<()> {
         validate_ip(ip)?;
-        self.ensure_table()?;
-        // Add drop rule for this IP
-        run_nft(&format!(
-            "add rule inet {} {} ip saddr {} drop",
-            TABLE_NAME, CHAIN_NAME, ip
-        ))?;
-        if !self.banned_ips.contains(&ip.to_string()) {
-            self.banned_ips.push(ip.to_string());
+        if self.banned_ips.iter().any(|b| b == ip) {
+            return Ok(());
         }
+        self.ensure_table()?;
+        // Prepend: a redirect is a terminal verdict, so a ban appended
+        // behind one never sees traffic to a protected service.
+        run_nft(&format!(
+            "insert rule inet {} {} {} drop",
+            TABLE_NAME,
+            CHAIN_NAME,
+            ban_match(ip)?
+        ))?;
+        self.banned_ips.push(ip.to_string());
         info!("Banned IP: {}", ip);
         Ok(())
     }
@@ -159,18 +173,8 @@ impl NftablesManager {
     pub fn unban_ip(&mut self, ip: &str) -> Result<()> {
         validate_ip(ip)?;
         self.banned_ips.retain(|i| i != ip);
-        // Re-apply all rules (flush chain, re-add redirects + remaining bans)
         if self.initialized {
-            self.flush_chain()?;
-            for rule in &self.rules.clone() {
-                self.add_redirect_rule(rule)?;
-            }
-            for banned in &self.banned_ips.clone() {
-                let _ = run_nft(&format!(
-                    "add rule inet {} {} ip saddr {} drop",
-                    TABLE_NAME, CHAIN_NAME, banned
-                ));
-            }
+            self.rewrite_chain()?;
         }
         info!("Unbanned IP: {}", ip);
         Ok(())
@@ -179,6 +183,27 @@ impl NftablesManager {
     /// List currently banned IPs.
     pub fn banned_ips(&self) -> &[String] {
         &self.banned_ips
+    }
+
+    /// Flush the chain and rebuild it from the bookkeeping, bans first: a
+    /// redirect is a terminal verdict and would hide the bans behind it.
+    fn rewrite_chain(&mut self) -> Result<()> {
+        if !self.initialized {
+            return Ok(());
+        }
+        self.flush_chain()?;
+        for ip in &self.banned_ips {
+            run_nft(&format!(
+                "add rule inet {} {} {} drop",
+                TABLE_NAME,
+                CHAIN_NAME,
+                ban_match(ip)?
+            ))?;
+        }
+        for rule in &self.rules {
+            self.add_redirect_rule(rule)?;
+        }
+        Ok(())
     }
 
     /// Delete the entire nftables table.
@@ -204,6 +229,9 @@ impl NftablesManager {
             return Ok(());
         }
 
+        // A table found here was not built by this process: replace it
+        // instead of layering rules over redirects of unknown targets.
+        let _ = run_nft(&format!("delete table inet {}", TABLE_NAME));
         run_nft(&format!("add table inet {}", TABLE_NAME))?;
         run_nft(&format!(
             "add chain inet {} {} {{ type nat hook prerouting priority dstnat \\; }}",
@@ -250,4 +278,50 @@ fn run_nft(cmd: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bans_carry_the_address_family() {
+        assert_eq!(ban_match("10.0.0.1").unwrap(), "ip saddr 10.0.0.1");
+        assert_eq!(ban_match("10.0.0.1/32").unwrap(), "ip saddr 10.0.0.1/32");
+        assert_eq!(ban_match("fd00::1").unwrap(), "ip6 saddr fd00::1");
+        assert!(ban_match("bogus").is_err());
+    }
+
+    #[test]
+    fn remove_keeps_the_other_transport_and_the_bans() {
+        let mut nft = NftablesManager::new();
+        nft.banned_ips = vec!["10.0.0.1".into()];
+        nft.rules = vec![
+            RedirectRule {
+                protocol: "tcp".into(),
+                original_port: 17001,
+                redirect_port: 27001,
+            },
+            RedirectRule {
+                protocol: "tcp".into(),
+                original_port: 17002,
+                redirect_port: 27002,
+            },
+            RedirectRule {
+                protocol: "udp".into(),
+                original_port: 17001,
+                redirect_port: 37001,
+            },
+        ];
+        // Without a table in the kernel nothing is rewritten: the test
+        // host must stay untouched, only the bookkeeping changes.
+        nft.remove_redirect("tcp", 17001).unwrap();
+        let ports: Vec<(String, u16)> = nft
+            .rules
+            .iter()
+            .map(|r| (r.protocol.clone(), r.original_port))
+            .collect();
+        assert_eq!(ports, vec![("tcp".into(), 17002), ("udp".into(), 17001)]);
+        assert_eq!(nft.banned_ips, vec!["10.0.0.1".to_string()]);
+    }
 }
