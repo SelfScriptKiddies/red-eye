@@ -111,6 +111,17 @@ fn ca_root_path(config: &AgentConfig) -> Option<PathBuf> {
     (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
 
+/// A `tls://` or `tlsfirst://` host needs the ClientHello before any INFO:
+/// behind the nginx stream edge the TLS listener is implicit and waits for us.
+fn is_tls_host(url: &str) -> bool {
+    match url.split_once("://") {
+        Some((scheme, _)) => {
+            scheme.eq_ignore_ascii_case("tls") || scheme.eq_ignore_ascii_case("tlsfirst")
+        }
+        None => false,
+    }
+}
+
 /// Credentials plus the optional CA root; every agent connect goes through
 /// this so TLS setup cannot drift between call sites.
 fn connect_options(config: &AgentConfig) -> anyhow::Result<ConnectOptions> {
@@ -118,6 +129,11 @@ fn connect_options(config: &AgentConfig) -> anyhow::Result<ConnectOptions> {
         config.nats_login.clone(),
         config.nats_password.clone(),
     );
+    let options = if is_tls_host(&config.nats_host) {
+        options.tls_first()
+    } else {
+        options
+    };
     let Some(path) = ca_root_path(config) else {
         return Ok(options);
     };
@@ -351,6 +367,34 @@ mod tests {
         // rewrite it on the way to connect().
         assert_eq!(config.nats_host, "tls://nats.example:4222");
         assert!(connect_options(&config).is_ok());
+    }
+
+    /// `tls://` (and `tlsfirst://`) must flip async-nats into tls-first
+    /// mode; the flag is pub(crate) so Debug output is the only window.
+    #[test]
+    fn tls_host_connects_tls_first() {
+        assert!(is_tls_host("tls://nats.example:4222"));
+        assert!(is_tls_host("tlsfirst://nats.example:4222"));
+        let config =
+            AgentConfig::parse_from(["red-eye-agent", "--nats-host", "tls://nats.example:4222"]);
+        let debug = format!("{:?}", connect_options(&config).unwrap());
+        assert!(
+            debug.contains(r#""tls_first": true"#),
+            "tls_first must be on for a tls host: {debug}"
+        );
+    }
+
+    #[test]
+    fn plaintext_host_does_not() {
+        for url in ["nats://nats.example:4222", "nats.example:4222"] {
+            assert!(!is_tls_host(url));
+            let config = AgentConfig::parse_from(["red-eye-agent", "--nats-host", url]);
+            let debug = format!("{:?}", connect_options(&config).unwrap());
+            assert!(
+                debug.contains(r#""tls_first": false"#),
+                "tls_first must stay off for {url}: {debug}"
+            );
+        }
     }
 
     /// Batch losses are counted in packets, not events: a failed publish of
