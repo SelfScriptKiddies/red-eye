@@ -988,23 +988,66 @@ async fn soc_result(
 }
 
 /// GET /api/mcp/tags: the tag definitions an operator can filter by,
-/// projected to the fields a tool caller needs.
+/// folded per name so the pattern rows of a URL-sourced filter are one entry.
 #[get("/mcp/tags")]
 async fn list_tags(pool: web::Data<PgPool>, req: HttpRequest) -> impl Responder {
     if let Err(r) = guard(pool.get_ref(), &req).await {
         return r;
     }
-    match sqlx::query_as::<_, (i64, String, String, String)>(
-        "SELECT id, name, template_type, action FROM tag_name ORDER BY name LIMIT 200",
+    match sqlx::query_as::<
+        _,
+        (
+            i64,
+            String,
+            String,
+            String,
+            i64,
+            Option<String>,
+            Option<i64>,
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<String>,
+        ),
+    >(
+        "SELECT MIN(id), name, \
+                CASE WHEN bool_or(template_type = 'url') THEN 'url' ELSE MIN(template_type) END, \
+                MIN(action), \
+                COUNT(*) FILTER (WHERE source_parent_id IS NOT NULL)::bigint, \
+                MAX(source_status), MAX(source_version), MAX(source_last_ok_at), \
+                MAX(source_last_error) \
+         FROM tag_name GROUP BY name ORDER BY name LIMIT 200",
     )
     .fetch_all(pool.get_ref())
     .await
     {
         Ok(rows) => HttpResponse::Ok().json(
             rows.into_iter()
-                .map(|(id, name, template_type, action)| {
-                    json!({"id": id, "name": name, "template_type": template_type, "action": action})
-                })
+                .map(
+                    |(
+                        id,
+                        name,
+                        template_type,
+                        action,
+                        patterns,
+                        status,
+                        version,
+                        last_ok_at,
+                        error,
+                    )| {
+                        let mut tag = json!({
+                            "id": id, "name": name, "template_type": template_type, "action": action
+                        });
+                        if template_type == "url" {
+                            tag["patterns"] = json!(patterns);
+                            tag["source"] = json!({
+                                "status": status,
+                                "version": version,
+                                "last_ok_at": last_ok_at.map(|t| t.timestamp()),
+                                "last_error": error,
+                            });
+                        }
+                        tag
+                    },
+                )
                 .collect::<Vec<_>>(),
         ),
         Err(e) => crate::api::sqlx_error_response(&e),
@@ -1021,10 +1064,20 @@ async fn component_health(
         .fetch_one(pool.get_ref())
         .await
         .is_ok();
+    // Every mutation echoes this back as expected_revision.
+    let revision: Option<i64> =
+        sqlx::query_scalar("SELECT revision FROM control_plane_revision WHERE id = 1")
+            .fetch_optional(pool.get_ref())
+            .await
+            .ok()
+            .flatten();
+    let filter_sources = crate::api::tag::filter_source::health(pool.get_ref()).await;
     HttpResponse::Ok().json(json!({
         "db": db_ok,
         "health_state": health.state(),
         "p95_ms": health.p95_ms(),
+        "revision": revision,
+        "filter_sources": filter_sources,
     }))
 }
 

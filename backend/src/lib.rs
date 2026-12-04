@@ -556,6 +556,9 @@ pub async fn run() -> std::io::Result<()> {
         });
     }
 
+    // URL-sourced filters: fetch their documents and install the revisions.
+    api::tag::filter_source::spawn(pool.clone(), updater_arc.clone());
+
     // Subscribe to agent Docker container listings (UI "add by container")
     spawn_docker_containers_listener(agent_nats_client.clone(), agent_service.clone());
 
