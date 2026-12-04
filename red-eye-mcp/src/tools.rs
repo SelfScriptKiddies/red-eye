@@ -391,18 +391,22 @@ pub fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "create_filter",
-            description: "Create a match filter. Requires expected_revision, confirm=true, reason. full_control only.",
+            description: "Create a match filter. Requires expected_revision, confirm=true, reason. full_control only. template_type url takes its patterns from a fetched document (source_url, source_interval_secs, optional basic auth); template is empty and the document is installed as new revisions of the same filter.",
             class: ToolClass::Mutation,
             schema: json!({
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "maxLength": 255},
                     "color": {"type": "integer", "minimum": 0, "maximum": 360},
-                    "template_type": {"type": "string", "enum": ["regex", "substr", "bsubstr", "expression"]},
-                    "template": {"type": "string", "maxLength": 255, "description": "payload pattern; empty for expression"},
+                    "template_type": {"type": "string", "enum": ["regex", "substr", "bsubstr", "expression", "url"]},
+                    "template": {"type": "string", "maxLength": 255, "description": "payload pattern; empty for expression and url"},
                     "direction": {"type": "string", "enum": ["in", "out", "both"]},
                     "special_type": {"type": "string", "enum": ["flag", "alert", "block", "block_conn", "favorite"]},
                     "expression_source": {"type": "string", "maxLength": 4096},
+                    "source_url": {"type": "string", "maxLength": 2048, "description": "url only: http(s) address of the filter document, no user:password in it"},
+                    "source_interval_secs": {"type": "integer", "minimum": 10, "maximum": 86400, "description": "url only: seconds between fetches"},
+                    "source_auth_user": {"type": "string", "maxLength": 255, "description": "url only: basic auth user"},
+                    "source_auth_password": {"type": "string", "maxLength": 1024, "description": "url only: basic auth password; write-only, never returned or logged"},
                     "expected_revision": {"type": "integer"},
                     "confirm": {"type": "boolean"},
                     "reason": {"type": "string", "maxLength": 500}
@@ -412,7 +416,7 @@ pub fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "update_filter",
-            description: "Update a filter's name, template, direction or type. Requires expected_revision, confirm=true, reason. full_control only.",
+            description: "Update a filter's name, template, direction, type or source. Requires expected_revision, confirm=true, reason. full_control only. source_auth_password omitted keeps the stored one, an empty string removes it.",
             class: ToolClass::Mutation,
             schema: json!({
                 "type": "object",
@@ -420,11 +424,15 @@ pub fn catalog() -> Vec<ToolDef> {
                     "filter_id": {"type": "integer"},
                     "name": {"type": "string", "maxLength": 255},
                     "color": {"type": "integer", "minimum": 0, "maximum": 360},
-                    "template_type": {"type": "string", "enum": ["regex", "substr", "bsubstr", "expression"]},
-                    "template": {"type": "string", "maxLength": 255, "description": "payload pattern; empty for expression"},
+                    "template_type": {"type": "string", "enum": ["regex", "substr", "bsubstr", "expression", "url"]},
+                    "template": {"type": "string", "maxLength": 255, "description": "payload pattern; empty for expression and url"},
                     "direction": {"type": "string", "enum": ["in", "out", "both"]},
                     "special_type": {"type": "string", "enum": ["flag", "alert", "block", "block_conn", "favorite"]},
                     "expression_source": {"type": "string", "maxLength": 4096},
+                    "source_url": {"type": "string", "maxLength": 2048, "description": "url only: http(s) address of the filter document, no user:password in it"},
+                    "source_interval_secs": {"type": "integer", "minimum": 10, "maximum": 86400, "description": "url only: seconds between fetches"},
+                    "source_auth_user": {"type": "string", "maxLength": 255, "description": "url only: basic auth user"},
+                    "source_auth_password": {"type": "string", "maxLength": 1024, "description": "url only: basic auth password; omitted keeps it, empty string removes it; never returned or logged"},
                     "enabled": {"type": "boolean"},
                     "expected_revision": {"type": "integer"},
                     "confirm": {"type": "boolean"},
@@ -903,6 +911,10 @@ pub async fn dispatch_mutation(
                 "direction",
                 "special_type",
                 "expression_source",
+                "source_url",
+                "source_interval_secs",
+                "source_auth_user",
+                "source_auth_password",
             ] {
                 if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
                     body[k] = v.clone();
@@ -921,6 +933,10 @@ pub async fn dispatch_mutation(
                 "special_type",
                 "expression_source",
                 "enabled",
+                "source_url",
+                "source_interval_secs",
+                "source_auth_user",
+                "source_auth_password",
             ] {
                 if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
                     body[k] = v.clone();
@@ -1263,6 +1279,35 @@ mod tests {
         }
     }
 
+    /// Both tools carry the source fields to the backend; the password
+    /// is never echoed by a schema.
+    #[test]
+    fn filter_schemas_carry_the_source_fields() {
+        for name in ["create_filter", "update_filter"] {
+            let def = catalog().into_iter().find(|t| t.name == name).unwrap();
+            for field in [
+                "source_url",
+                "source_interval_secs",
+                "source_auth_user",
+                "source_auth_password",
+            ] {
+                assert!(
+                    def.schema["properties"][field].is_object(),
+                    "{name}: {field} missing"
+                );
+            }
+            assert_eq!(
+                def.schema["properties"]["source_interval_secs"]["minimum"],
+                json!(10)
+            );
+            let text = def.schema.to_string();
+            assert!(
+                text.contains("never returned"),
+                "{name}: password must be marked write-only"
+            );
+        }
+    }
+
     #[test]
     fn health_result_names_the_mode() {
         let base = json!({"db": true});
@@ -1278,7 +1323,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             def.schema["properties"]["template_type"]["enum"],
-            json!(["regex", "substr", "bsubstr", "expression"])
+            json!(["regex", "substr", "bsubstr", "expression", "url"])
         );
         assert_eq!(
             def.schema["properties"]["expression_source"]["maxLength"],
