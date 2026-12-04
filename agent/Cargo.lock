@@ -857,7 +857,7 @@ dependencies = [
 [[package]]
 name = "harpoon-core"
 version = "0.1.0"
-source = "git+https://github.com/SelfScriptKiddies/Harpoon.git?branch=fix%2Fcore-mitm-local-upstream#e85fb5d7e44a3dbe948fe456518bbca5e76cbdff"
+source = "git+https://github.com/SelfScriptKiddies/Harpoon.git?branch=fix%2Fcore-mitm-local-upstream#45dfb3c1f7673503390ebae2b93a461c4631962a"
 dependencies = [
  "arc-swap",
  "bytes",
