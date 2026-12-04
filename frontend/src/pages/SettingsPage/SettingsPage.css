@@ -163,6 +163,14 @@
     color: white;
 }
 
+.option-badge.source-status.pending {
+    background-color: var(--re-warning);
+}
+
+.option-badge.source-status.stale {
+    background-color: var(--re-danger);
+}
+
 .filter-header {
     display: flex;
     justify-content: space-between;
