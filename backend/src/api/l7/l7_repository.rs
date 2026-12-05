@@ -283,6 +283,49 @@ impl L7Repository {
         Ok((rows, hits))
     }
 
+    /// Headers and a bounded payload prefix for known HTTP messages, so a
+    /// search answer can carry an excerpt without a call per hit.
+    pub async fn http_excerpts(
+        &self,
+        ids: &[i64],
+    ) -> Result<Vec<crate::api::l7::l7_dto::HttpExcerptRow>, Error> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query_as::<_, crate::api::l7::l7_dto::HttpExcerptRow>(
+            r#"
+            SELECT m.id, hs.headers, m.body_offset, m.body_length,
+                   substring(p.packet_data from 1 for 8192) AS data
+            FROM http_message m
+            LEFT JOIN header_set hs ON hs.id = m.header_set_id
+            LEFT JOIN packets p ON p.id = m.packet_id AND p.timestamp = m.timestamp
+            WHERE m.id = ANY($1)
+            "#,
+        )
+        .bind(ids)
+        .fetch_all(&self.pgpool)
+        .await
+    }
+
+    /// Decoded body start for known gRPC messages.
+    pub async fn grpc_bodies(&self, ids: &[i64]) -> Result<Vec<(i64, Option<String>)>, Error> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query_as::<_, (i64, Option<String>)>(
+            r#"
+            SELECT g.id, left(b.decoded_json, $2)
+            FROM grpc_message g
+            LEFT JOIN grpc_body_set b ON b.id = g.body_set_id
+            WHERE g.id = ANY($1)
+            "#,
+        )
+        .bind(ids)
+        .bind(crate::api::l7::EXCERPT_BODY_CHARS as i32)
+        .fetch_all(&self.pgpool)
+        .await
+    }
+
     /// The gRPC twin: method-name substring or a substring over the
     /// decoded body JSON, same window and service scoping, same units
     /// as the HTTP search.

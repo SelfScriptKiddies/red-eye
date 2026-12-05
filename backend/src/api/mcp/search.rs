@@ -17,8 +17,13 @@ use crate::api::soc::settings::MCP_SERVICE_TOKEN;
 pub(crate) const SEARCH_DEFAULT_LIMIT: i64 = 50;
 pub(crate) const MAX_LIMIT: i64 = 100;
 pub(crate) const MAX_WINDOW_MS: i64 = 300_000;
+/// Window of a search that names no bounds. Five minutes of checker and
+/// exploit traffic made a common needle time out on the stand.
+pub(crate) const DEFAULT_WINDOW_MS: i64 = 60_000;
 const SNIPPET_CONTEXT: i64 = 60;
 const STATEMENT_TIMEOUT_SQL: &str = "SET LOCAL statement_timeout = '2s'";
+const TIMEOUT_HINT: &str = "search timed out: narrow the window to 60 seconds or less \
+    (from_secs, to_secs), add service_name or service_id, or use a longer needle";
 
 #[derive(Deserialize)]
 pub struct SearchQuery {
@@ -73,8 +78,9 @@ pub(crate) fn escape_like(p: &str) -> String {
 }
 
 /// A missing bound is derived so the window never exceeds the cap; only
-/// an explicitly wide window is rejected. Bounds are wire-unit
-/// milliseconds; callers divide them by 1000 before binding.
+/// an explicitly wide window is rejected. Without any bound the window is
+/// the last minute. Bounds are wire-unit milliseconds; callers divide
+/// them by 1000 before binding.
 pub(crate) fn resolve_window(
     start_time: Option<i64>,
     end_time: Option<i64>,
@@ -83,6 +89,9 @@ pub(crate) fn resolve_window(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
+    if start_time.is_none() && end_time.is_none() {
+        return Ok((now - DEFAULT_WINDOW_MS, now));
+    }
     let end = end_time.unwrap_or_else(|| start_time.map_or(now, |s| s + MAX_WINDOW_MS));
     let start = start_time.unwrap_or(end - MAX_WINDOW_MS);
     if end - start > MAX_WINDOW_MS {
@@ -116,32 +125,23 @@ async fn search(pool: &PgPool, q: SearchQuery) -> HttpResponse {
         Err(r) => return r,
     };
 
-    // The payload text is projected only for the page, and the snippet is
-    // cut in SQL, so a whole payload never leaves the database.
-    let mut sql = format!(
+    // Stage one finds the newest limit + 1 matching packets by id: one
+    // payload_ascii per candidate (the index recheck) and no count over
+    // every match. Stage two cuts the snippet for the page alone.
+    let mut sql = String::from(
         r#"
-        SELECT page.id, page.stream_id, page.service_id, page.service_name, page.timestamp_ms,
-               substring(page.payload_text FROM GREATEST(page.pos - {ctx}, 1)
-                         FOR page.pos + char_length($2) + {ctx}
-                             - GREATEST(page.pos - {ctx}, 1)) AS snippet,
-               page.hits, page.direction
-        FROM (
-            SELECT p.id, p.stream_id, sv.id AS service_id, sv.name AS service_name,
-                   p.timestamp * 1000 AS timestamp_ms,
-                   payload_ascii(p.packet_data) AS payload_text,
-                   GREATEST(position(lower($2) IN lower(payload_ascii(p.packet_data))), 1) AS pos,
-                   COUNT(*) OVER() AS hits, p.direction
+        WITH page AS (
+            SELECT p.id, p.timestamp
             FROM packets p
             JOIN stream s ON s.id = p.stream_id
             JOIN service sv ON sv.id = s.service_id
             WHERE payload_ascii(p.packet_data) ILIKE $1 ESCAPE '\'
-              AND (p.timestamp, p.id) < ($3, $4)
-              AND p.timestamp >= $5
-              AND p.timestamp < $6
+              AND (p.timestamp, p.id) < ($2, $3)
+              AND p.timestamp >= $4
+              AND p.timestamp < $5
         "#,
-        ctx = SNIPPET_CONTEXT
     );
-    let mut n = 7;
+    let mut n = 6;
     for (cond, present) in [
         (" AND s.service_id = {n}::bigint", q.service_id.is_some()),
         (" AND sv.name = {n}::text", q.service_name.is_some()),
@@ -154,8 +154,29 @@ async fn search(pool: &PgPool, q: SearchQuery) -> HttpResponse {
         }
     }
     sql.push_str(&format!(
-        " ORDER BY p.timestamp DESC, p.id DESC LIMIT ${}\n        ) page",
-        n
+        r#"
+            ORDER BY p.timestamp DESC, p.id DESC LIMIT ${n}
+        ),
+        matched AS (
+            SELECT p.id, p.stream_id, page.timestamp * 1000 AS ts_ms, p.direction,
+                   payload_ascii(p.packet_data) AS text,
+                   GREATEST(position(lower(${pat}) IN lower(payload_ascii(p.packet_data))), 1) AS pos
+            FROM page
+            JOIN packets p ON p.id = page.id AND p.timestamp = page.timestamp
+        )
+        SELECT m.id, m.stream_id, sv.id AS service_id, sv.name AS service_name, m.ts_ms,
+               substring(m.text FROM GREATEST(m.pos - {ctx}, 1)
+                         FOR m.pos + char_length(${pat}) + {ctx}
+                             - GREATEST(m.pos - {ctx}, 1)) AS snippet,
+               m.direction
+        FROM matched m
+        JOIN stream s ON s.id = m.stream_id
+        JOIN service sv ON sv.id = s.service_id
+        ORDER BY m.ts_ms DESC, m.id DESC
+        "#,
+        n = n,
+        pat = n + 1,
+        ctx = SNIPPET_CONTEXT
     ));
 
     let mut tx = match pool.begin().await {
@@ -168,9 +189,8 @@ async fn search(pool: &PgPool, q: SearchQuery) -> HttpResponse {
     // The wire bounds and cursor are milliseconds; packets.timestamp is
     // epoch seconds, so they are divided before the keyset and window
     // compare in the column's unit.
-    let mut query = sqlx::query_as::<_, (i64, i64, i64, String, i64, String, i64, String)>(&sql)
+    let mut query = sqlx::query_as::<_, (i64, i64, i64, String, i64, String, String)>(&sql)
         .bind(escape_like(pattern))
-        .bind(pattern)
         .bind(q.cursor_time.map_or(i64::MAX, |t| t / 1000))
         .bind(q.cursor_id.unwrap_or(i64::MAX))
         .bind(start / 1000)
@@ -181,18 +201,27 @@ async fn search(pool: &PgPool, q: SearchQuery) -> HttpResponse {
     if let Some(v) = &q.service_name {
         query = query.bind(v.clone());
     }
-    match query.bind(limit).fetch_all(&mut *tx).await {
+    // One row more than asked tells that the window holds more matches
+    // without counting them all.
+    match query
+        .bind(limit + 1)
+        .bind(pattern)
+        .fetch_all(&mut *tx)
+        .await
+    {
         Ok(rows) => {
-            let hits = rows.first().map(|r| r.6).unwrap_or(0);
+            let truncated = rows.len() as i64 > limit;
+            let rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
+            let hits = rows.len() as i64 + i64::from(truncated);
             let items = rows
                 .iter()
                 .map(|r| {
                     let mut item = json!({
                         "packet_id": r.0, "stream_id": r.1, "service_id": r.2,
                         "service_name": r.3, "timestamp": r.4, "snippet": r.5,
-                        "direction": r.7,
+                        "direction": r.6,
                     });
-                    if let Some(label) = crate::api::mcp::resources::direction_label(&r.7) {
+                    if let Some(label) = crate::api::mcp::resources::direction_label(&r.6) {
                         item["direction_label"] = json!(label);
                     }
                     item
@@ -201,12 +230,12 @@ async fn search(pool: &PgPool, q: SearchQuery) -> HttpResponse {
             HttpResponse::Ok().json(json!({
                 "hits": hits,
                 "items": items,
-                "truncated": hits > rows.len() as i64,
+                "truncated": truncated,
                 "took_ms": started.elapsed().as_millis() as i64,
             }))
         }
         Err(e) if is_statement_timeout(&e) => {
-            HttpResponse::ServiceUnavailable().json(json!({"error": "search timed out"}))
+            HttpResponse::ServiceUnavailable().json(json!({"error": TIMEOUT_HINT}))
         }
         Err(e) => crate::api::sqlx_error_response(&e),
     }
@@ -745,7 +774,7 @@ mod tests {
         assert_eq!(
             body["hits"],
             json!(1),
-            "the default five-minute window holds only the fresh row: {}",
+            "the default one-minute window holds only the fresh row: {}",
             body
         );
         let items = body["items"].as_array().expect("items is an array");
@@ -796,20 +825,20 @@ mod tests {
                 assert!(items.is_empty(), "the pages after the last are empty");
                 break;
             }
-            // COUNT(*) OVER() runs after the cursor predicate, so a later
-            // page reports the remaining hits, not the total.
-            let expected_hits = 6 - 2 * page;
+            // A page reports its own rows plus one when more follow; the
+            // total is not counted.
+            let more = page < 2;
             assert_eq!(
                 body["hits"],
-                json!(expected_hits),
-                "page {} reports the remaining hits: {}",
+                json!(2 + i64::from(more)),
+                "page {} reports its rows plus one when more follow: {}",
                 page,
                 body
             );
             assert_eq!(
                 body["truncated"],
-                json!(expected_hits > items.len() as i64),
-                "page {} is truncated exactly when hits exceed the page",
+                json!(more),
+                "page {} is truncated exactly when more follow",
                 page
             );
             let mut page_ts = Vec::new();

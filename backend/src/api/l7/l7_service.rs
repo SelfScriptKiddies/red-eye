@@ -14,6 +14,20 @@ impl L7Service {
         }
     }
 
+    pub async fn http_excerpts(
+        &self,
+        ids: &[i64],
+    ) -> Result<Vec<crate::api::l7::l7_dto::HttpExcerptRow>, sqlx::Error> {
+        self.repository.http_excerpts(ids).await
+    }
+
+    pub async fn grpc_bodies(
+        &self,
+        ids: &[i64],
+    ) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+        self.repository.grpc_bodies(ids).await
+    }
+
     pub async fn get_messages_by_stream(&self, stream_id: i64) -> Result<Vec<HttpMessage>, Error> {
         self.repository.get_messages_by_stream(stream_id).await
     }

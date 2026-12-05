@@ -67,6 +67,16 @@ pub struct HttpMessageHit {
     pub hits: i64,
 }
 
+/// Material of one HTTP message for an excerpt in a search answer.
+#[derive(sqlx::FromRow)]
+pub struct HttpExcerptRow {
+    pub id: i64,
+    pub headers: Option<serde_json::Value>,
+    pub body_offset: Option<i32>,
+    pub body_length: Option<i32>,
+    pub data: Option<Vec<u8>>,
+}
+
 /// One gRPC message hit of the bounded message search. `grpc_service` is
 /// the gRPC service name from the wire, distinct from the monitored
 /// service the query filters by.

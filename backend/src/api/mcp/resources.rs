@@ -617,7 +617,7 @@ async fn stream_messages(
     }))
 }
 
-fn text_preview(bytes: &[u8]) -> String {
+pub(crate) fn text_preview(bytes: &[u8]) -> String {
     let s: String = bytes
         .iter()
         .map(|b| {
@@ -675,7 +675,7 @@ fn http_object(
 
 /// body_length bytes at body_offset inside the original packet bytes
 /// (analyzer semantics), rendered as text and capped at max_entry.
-fn body_excerpt(
+pub(crate) fn body_excerpt(
     data: Option<&[u8]>,
     body_offset: Option<i32>,
     body_length: Option<i32>,
