@@ -1,7 +1,7 @@
 use crate::configuration::updater::dto;
 use crate::proto_schema::ProtoSchema;
 use dashmap::DashMap;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -21,7 +21,8 @@ pub struct AgentRegistryEntry {
 }
 
 pub struct Cache {
-    pub services: Arc<RwLock<HashMap<usize, dto::Service>>>,
+    /// Id-ordered so "first match" is the lowest id, not map order.
+    pub services: Arc<RwLock<BTreeMap<usize, dto::Service>>>,
     pub streams: Arc<StreamsCache>,
     pub stream_locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
     pub proto_schemas: Arc<RwLock<HashMap<usize, ProtoSchema>>>,
@@ -45,7 +46,7 @@ pub struct Cache {
 impl Cache {
     pub fn new(stream_ttl_secs: u64) -> Self {
         Cache {
-            services: Arc::new(RwLock::new(HashMap::new())),
+            services: Arc::new(RwLock::new(BTreeMap::new())),
             streams: Arc::new(StreamsCache::new(stream_ttl_secs)),
             stream_locks: Arc::new(DashMap::new()),
             proto_schemas: Arc::new(RwLock::new(HashMap::new())),
@@ -159,6 +160,30 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_service() -> dto::Service {
+        dto::Service {
+            name: "team-site".into(),
+            port: 8080,
+            protocol: dto::TransportProto::Tcp,
+            chunked_transfer_encoding: false,
+            decrypt_tls: false,
+            inflate_websockets: false,
+            merge_adjacent_packets: false,
+            urldecode: false,
+            http_parse: false,
+        }
+    }
+
+    #[test]
+    fn services_iterate_in_id_order() {
+        let cache = Cache::new(60);
+        for id in [3usize, 1, 2] {
+            cache.services.write().unwrap().insert(id, sample_service());
+        }
+        let ids: Vec<usize> = cache.services.read().unwrap().keys().copied().collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+    }
 
     #[test]
     fn stream_packet_counter_increments_and_clears() {
