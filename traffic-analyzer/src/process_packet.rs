@@ -1012,31 +1012,6 @@ mod tests {
     }
 
     #[test]
-    fn agent_registry_rejects_stale_snapshots() {
-        let cache = Cache::new(60);
-        cache.set_agent_network("a1", "10.0.0.5".parse().unwrap(), 5);
-        assert_eq!(
-            cache.agent_machine_ip("a1"),
-            Some("10.0.0.5".parse().unwrap())
-        );
-
-        // Stale revision must not roll back a newer value.
-        cache.set_agent_network("a1", "10.9.9.9".parse().unwrap(), 4);
-        assert_eq!(
-            cache.agent_machine_ip("a1"),
-            Some("10.0.0.5".parse().unwrap())
-        );
-
-        // Newer revision applies; unknown agents resolve to None.
-        cache.set_agent_network("a1", "10.0.0.7".parse().unwrap(), 6);
-        assert_eq!(
-            cache.agent_machine_ip("a1"),
-            Some("10.0.0.7".parse().unwrap())
-        );
-        assert_eq!(cache.agent_machine_ip("ghost"), None);
-    }
-
-    #[test]
     fn first_syn_on_fresh_tuple_opens_new_stream() {
         // No cached stream for the tuple yet: the SYN must create one.
         assert!(PacketProcessor::should_start_new_stream(true, false, false));

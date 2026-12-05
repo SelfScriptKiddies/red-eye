@@ -385,7 +385,7 @@ async fn warm_agent_registry_from_db(db: &db::DB, cache: &cache::Cache) {
         let Ok(machine_ip) = value.parse() else {
             continue;
         };
-        cache.set_agent_network(&agent_id, machine_ip, revision.max(0) as u64);
+        cache.apply_agent_state(&agent_id, Some(machine_ip), None, revision.max(0) as u64);
         registered += 1;
     }
     info!(

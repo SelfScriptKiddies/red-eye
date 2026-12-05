@@ -1,7 +1,7 @@
 use crate::cache;
 use crate::configuration::ApplicationConfig;
 use crate::message_broker::create_consumer;
-use crate::wire::{self, SettingsEnvelope, WireConfigSync};
+use crate::wire::{self, SettingsEnvelope, WireAgentConfigSnapshot, WireConfigSync};
 use anyhow::Result;
 use async_nats::{
     jetstream::{
@@ -348,24 +348,7 @@ impl UpdateListener {
                         // network section is needed here; the service set
                         // for analyzers arrives via ConfigSync.
                         Some(wire::settings_envelope::Update::AgentSnapshot(snapshot)) => {
-                            if let Some(network) = &snapshot.network {
-                                if let Ok(machine_ip) = network.machine_ip.parse() {
-                                    cache.set_agent_network(
-                                        &snapshot.agent_id,
-                                        machine_ip,
-                                        snapshot.revision,
-                                    );
-                                    debug!(
-                                        "Registry updated: agent '{}' machine_ip={} revision={}",
-                                        snapshot.agent_id, network.machine_ip, snapshot.revision
-                                    );
-                                } else {
-                                    debug!(
-                                        "Snapshot for agent '{}' carries unparseable machine_ip, ignored",
-                                        snapshot.agent_id
-                                    );
-                                }
-                            }
+                            apply_agent_snapshot(snapshot, &cache);
                         }
                         None => {
                             error!("Settings update envelope carries no update variant");
@@ -386,6 +369,28 @@ impl UpdateListener {
             }
         }
         Ok(())
+    }
+}
+
+fn apply_agent_snapshot(snapshot: WireAgentConfigSnapshot, cache: &cache::Cache) {
+    if let Some(network) = &snapshot.network {
+        if let Ok(machine_ip) = network.machine_ip.parse() {
+            cache.apply_agent_state(
+                &snapshot.agent_id,
+                Some(machine_ip),
+                None,
+                snapshot.revision,
+            );
+            debug!(
+                "Registry updated: agent '{}' machine_ip={} revision={}",
+                snapshot.agent_id, network.machine_ip, snapshot.revision
+            );
+        } else {
+            debug!(
+                "Snapshot for agent '{}' carries unparseable machine_ip, ignored",
+                snapshot.agent_id
+            );
+        }
     }
 }
 
