@@ -531,10 +531,18 @@ async fn handle_status(resp: reqwest::Response) -> Result<reqwest::Response, Bac
                 .unwrap_or_else(|| body.chars().take(200).collect());
             Err(BackendError::Rejected { status, message })
         }
-        other => Err(BackendError::Unavailable(format!(
-            "backend status {}",
-            other
-        ))),
+        // A 503 from a bounded search names the way out; keep its words.
+        other => {
+            let body = resp.text().await.unwrap_or_default();
+            let message = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(|s| s.to_string()))
+                .unwrap_or_else(|| format!("backend status {}", other));
+            Err(BackendError::Rejected {
+                status: other,
+                message,
+            })
+        }
     }
 }
 

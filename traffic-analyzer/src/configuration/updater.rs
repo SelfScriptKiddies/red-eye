@@ -120,6 +120,9 @@ pub mod dto {
         };
 
         let matcher = match filter.filter_type.as_str() {
+            // A URL-sourced filter is a container; its pattern rows arrive
+            // as filters of their own.
+            "url" => return None,
             "ip_cidr" => {
                 let (addr_text, prefix) = match filter.ip_network.rsplit_once('/') {
                     Some((a, p)) => (a, p.parse::<u8>().ok()?),

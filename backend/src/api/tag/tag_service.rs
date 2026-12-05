@@ -1,8 +1,9 @@
 use crate::api::tag::tag_dto::{
-    ACTIONS, DIRECTIONS, GROUP_BYS, IP_ENDPOINTS, MATCHER_TYPES, MAX_PATTERN_LEN, Tag, TagName,
-    TagNameCreate, TagValidationError,
+    ACTIONS, DIRECTIONS, GROUP_BYS, IP_ENDPOINTS, MATCHER_TYPES, MAX_PATTERN_LEN,
+    SOURCE_MAX_INTERVAL_SECS, SOURCE_MIN_INTERVAL_SECS, Tag, TagName, TagNameCreate,
+    TagValidationError,
 };
-use crate::api::tag::tag_repository::TagRepository;
+use crate::api::tag::tag_repository::{PasswordChange, TagRepository, TagUpdate};
 use ipnetwork::IpNetwork;
 use sqlx::PgPool;
 use std::net::IpAddr;
@@ -50,6 +51,14 @@ fn validate(tag_name: &TagNameCreate, action: &str) -> Result<(), TagValidationE
         return fail("action must be one of tag | flag | alert | block | block_connection");
     }
 
+    let threshold_present = has_threshold(tag_name);
+    if tag_name.template_type != "url" && source_present(tag_name) {
+        return fail("source fields are valid only for url filters");
+    }
+    if tag_name.template_type == "url" && threshold_present {
+        return fail("url filters take no threshold");
+    }
+
     match tag_name.template_type.as_str() {
         "ip_cidr" => {
             if !tag_name.template.is_empty() {
@@ -62,6 +71,20 @@ fn validate(tag_name: &TagNameCreate, action: &str) -> Result<(), TagValidationE
                 Some(ep) if IP_ENDPOINTS.contains(&ep) => {}
                 _ => return fail("ip_cidr filters require ip_endpoint = src | dst"),
             }
+        }
+        "url" => {
+            if !tag_name.template.is_empty() {
+                return fail(
+                    "url filters must not carry a payload pattern; patterns come from the document",
+                );
+            }
+            if tag_name.ip_network.is_some()
+                || tag_name.ip_endpoint.is_some()
+                || tag_name.expression_source.is_some()
+            {
+                return fail("url filters carry neither ip_cidr fields nor expression_source");
+            }
+            validate_source(tag_name)?;
         }
         "expression" => {
             if tag_name.ip_network.is_some() || tag_name.ip_endpoint.is_some() {
@@ -114,12 +137,8 @@ fn validate(tag_name: &TagNameCreate, action: &str) -> Result<(), TagValidationE
 
     // Thresholds gate only alert and block actions; tag and flag reject
     // them. Immediate alert/block filters omit the threshold entirely.
-    let threshold_present = tag_name.threshold_count.is_some()
-        || tag_name.threshold_window_secs.is_some()
-        || tag_name.threshold_group_by.is_some()
-        || tag_name.threshold_cooldown_secs.is_some()
-        || tag_name.threshold_block_secs.is_some();
-    let threshold_action = matches!(action, "alert" | "block");
+    // A URL-sourced filter counts per pattern row, so it takes none.
+    let threshold_action = matches!(action, "alert" | "block") && tag_name.template_type != "url";
     if !threshold_action && threshold_present {
         return fail("thresholds are valid only for alert and block actions");
     }
@@ -180,6 +199,112 @@ pub(crate) fn normalize_cidr(input: &str) -> Result<IpNetwork, TagValidationErro
     IpNetwork::new(masked, net.prefix()).map_err(|_| fail())
 }
 
+/// Upper bounds of the source fields of a URL-sourced filter.
+pub const MAX_SOURCE_URL_LEN: usize = 2048;
+pub const MAX_SOURCE_USER_LEN: usize = 255;
+pub const MAX_SOURCE_PASSWORD_LEN: usize = 1024;
+
+fn has_threshold(tag_name: &TagNameCreate) -> bool {
+    tag_name.threshold_count.is_some()
+        || tag_name.threshold_window_secs.is_some()
+        || tag_name.threshold_group_by.is_some()
+        || tag_name.threshold_cooldown_secs.is_some()
+        || tag_name.threshold_block_secs.is_some()
+}
+
+fn source_present(tag_name: &TagNameCreate) -> bool {
+    tag_name
+        .source_url
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || tag_name.source_interval_secs.is_some()
+        || tag_name
+            .source_auth_user
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        || tag_name
+            .source_auth_password
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+}
+
+fn printable(text: &str) -> bool {
+    text.chars().all(|c| !c.is_control())
+}
+
+/// The feed address. Credentials in the URL would come back with every
+/// read and every log line, so the authority must be a bare host.
+fn validate_source_url(raw: &str) -> Result<String, TagValidationError> {
+    let url = raw.trim();
+    let lower = url.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"));
+    let fail = |msg: &str| Err(TagValidationError(msg.to_string()));
+    let Some(rest) = rest else {
+        return fail("source_url must start with http:// or https://");
+    };
+    if url.len() > MAX_SOURCE_URL_LEN {
+        return fail("source_url exceeds 2048 characters");
+    }
+    if !printable(url) || url.chars().any(char::is_whitespace) || !url.is_ascii() {
+        return fail("source_url must be printable ascii without spaces");
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return fail("source_url has no host");
+    }
+    if authority.contains('@') {
+        return fail("source_url must not carry user:password; use the auth fields");
+    }
+    Ok(url.to_string())
+}
+
+/// The password is validated but never normalized: its bytes go on the
+/// wire exactly as typed.
+fn validate_source(tag_name: &TagNameCreate) -> Result<(), TagValidationError> {
+    let fail = |msg: &str| Err(TagValidationError(msg.to_string()));
+    match tag_name.source_url.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            validate_source_url(raw)?;
+        }
+        _ => return fail("url filters require source_url"),
+    }
+    match tag_name.source_interval_secs {
+        Some(secs) if (SOURCE_MIN_INTERVAL_SECS..=SOURCE_MAX_INTERVAL_SECS).contains(&secs) => {}
+        _ => return fail("source_interval_secs must be between 10 and 86400"),
+    }
+    if let Some(user) = tag_name
+        .source_auth_user
+        .as_deref()
+        .filter(|u| !u.trim().is_empty())
+        && (user.trim().len() > MAX_SOURCE_USER_LEN || !printable(user))
+    {
+        return fail("source_auth_user must be at most 255 printable characters");
+    }
+    if let Some(secret) = tag_name
+        .source_auth_password
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        && (secret.len() > MAX_SOURCE_PASSWORD_LEN || !printable(secret))
+    {
+        return fail("source_auth_password must be at most 1024 printable characters");
+    }
+    // A password without a user would be stored and never sent.
+    if tag_name
+        .source_auth_password
+        .as_deref()
+        .is_some_and(|p| !p.is_empty())
+        && tag_name
+            .source_auth_user
+            .as_deref()
+            .is_none_or(str::is_empty)
+    {
+        return fail("source_auth_password requires source_auth_user");
+    }
+    Ok(())
+}
+
 /// Validate the regex source compiles within the documented compiled-size
 /// limit; rejected at save time, never shipped to consumers.
 fn validate_regex(pattern: &str) -> Result<(), TagValidationError> {
@@ -237,9 +362,14 @@ impl TagService {
         } else {
             None
         };
+        let password = if tag_name.template_type == "url" {
+            tag_name.source_auth_password.clone()
+        } else {
+            None
+        };
         Ok(self
             .repository
-            .create_tag_name(tag_name, action, ip_network)
+            .create_tag_name(tag_name, action, ip_network, password)
             .await?)
     }
 
@@ -259,7 +389,7 @@ impl TagService {
         &self,
         id: i64,
         tag_name: TagNameCreate,
-    ) -> Result<TagName, TagServiceError> {
+    ) -> Result<TagUpdate, TagServiceError> {
         let action = tag_name.resolved_action();
         validate(&tag_name, &action)?;
         let ip_network = if tag_name.template_type == "ip_cidr" {
@@ -269,13 +399,22 @@ impl TagService {
         } else {
             None
         };
+        let password = match tag_name.source_auth_password.as_deref() {
+            None => PasswordChange::Keep,
+            Some("") => PasswordChange::Remove,
+            Some(secret) => PasswordChange::Set(secret.to_string()),
+        };
         Ok(self
             .repository
-            .update_tag_name(id, tag_name, action, ip_network)
+            .update_tag_name(id, tag_name, action, ip_network, password)
             .await?)
     }
 
-    pub async fn set_tag_name_enabled(&self, id: i64, enabled: bool) -> Result<i64, sqlx::Error> {
+    pub async fn set_tag_name_enabled(
+        &self,
+        id: i64,
+        enabled: bool,
+    ) -> Result<(i64, Vec<TagName>), sqlx::Error> {
         self.repository.set_tag_name_enabled(id, enabled).await
     }
 
@@ -289,6 +428,11 @@ impl TagService {
 
     pub async fn get_all_tag_names(&self) -> Result<Vec<TagName>, sqlx::Error> {
         self.repository.get_all_tag_names().await
+    }
+
+    /// Every filter row the analyzers and agents evaluate.
+    pub async fn get_all_tag_rows(&self) -> Result<Vec<TagName>, sqlx::Error> {
+        self.repository.get_all_tag_rows().await
     }
 
     pub async fn get_tag_metrics(
@@ -333,6 +477,10 @@ mod tests {
             threshold_cooldown_secs: None,
             threshold_block_secs: None,
             expires_at: None,
+            source_url: None,
+            source_interval_secs: None,
+            source_auth_user: None,
+            source_auth_password: None,
         }
     }
 
@@ -459,6 +607,81 @@ mod tests {
 
         t.template = "flag\\{[a-z]+\\}".into();
         assert!(validate(&t, "tag").is_ok());
+    }
+
+    fn url_filter() -> TagNameCreate {
+        let mut t = base();
+        t.template_type = "url".into();
+        t.template = String::new();
+        t.source_url = Some("https://portal.example/api/v1/attack_data/red-eye-filter".into());
+        t.source_interval_secs = Some(60);
+        t.source_auth_user = Some("redeye".into());
+        t.source_auth_password = Some("s3cret".into());
+        t
+    }
+
+    #[test]
+    fn url_filter_needs_address_and_interval() {
+        assert!(validate(&url_filter(), "tag").is_ok());
+
+        let mut t = url_filter();
+        t.template = "leftover".into();
+        assert!(validate(&t, "tag").is_err());
+
+        let mut t = url_filter();
+        t.source_url = None;
+        assert!(validate(&t, "tag").is_err());
+
+        let mut t = url_filter();
+        t.source_interval_secs = Some(9);
+        assert!(validate(&t, "tag").is_err());
+
+        let mut t = url_filter();
+        t.threshold_count = Some(5);
+        assert!(validate(&t, "alert").is_err());
+    }
+
+    #[test]
+    fn source_fields_are_rejected_on_other_matchers() {
+        let mut t = base();
+        t.source_url = Some("https://portal.example/feed".into());
+        assert!(validate(&t, "tag").is_err());
+    }
+
+    /// Credentials typed into the address would be returned by every read.
+    #[test]
+    fn source_url_refuses_embedded_credentials() {
+        assert!(validate_source_url("https://user:pw@portal.example/feed").is_err());
+        assert!(validate_source_url("ftp://portal.example/feed").is_err());
+        assert!(validate_source_url("https://portal .example/feed").is_err());
+        assert!(validate_source_url("https://").is_err());
+        assert_eq!(
+            validate_source_url("  https://portal.example/feed ").unwrap(),
+            "https://portal.example/feed"
+        );
+    }
+
+    #[test]
+    fn source_password_bounds() {
+        let mut t = url_filter();
+        t.source_auth_password = Some("x".repeat(1025));
+        assert!(validate(&t, "tag").is_err());
+
+        t.source_auth_password = Some("p@ss w0rd:!$&".to_string());
+        assert!(
+            validate(&t, "tag").is_ok(),
+            "printable characters pass as typed"
+        );
+
+        t.source_auth_password = Some("line\nbreak".to_string());
+        assert!(validate(&t, "tag").is_err(), "a control byte is refused");
+
+        t.source_auth_password = None;
+        assert!(validate(&t, "tag").is_ok(), "the password is optional");
+
+        let mut orphan = url_filter();
+        orphan.source_auth_user = None;
+        assert!(validate(&orphan, "tag").is_err(), "a password needs a user");
     }
 
     #[test]

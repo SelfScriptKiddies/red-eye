@@ -2,8 +2,17 @@ use serde::{Deserialize, Serialize};
 
 /// Matcher kinds of the unified filter model. template_type keeps its
 /// historical column name; regex/substr/bsubstr preserve their old
-/// behavior, ip_cidr and expression are new variants.
-pub const MATCHER_TYPES: [&str; 5] = ["regex", "substr", "bsubstr", "ip_cidr", "expression"];
+/// behavior, ip_cidr and expression are newer variants. url is a
+/// container fed by a fetched document.
+pub const MATCHER_TYPES: [&str; 6] = ["regex", "substr", "bsubstr", "ip_cidr", "expression", "url"];
+
+/// Refresh bounds of a URL-sourced filter, in seconds.
+pub const SOURCE_MIN_INTERVAL_SECS: i32 = 10;
+pub const SOURCE_MAX_INTERVAL_SECS: i32 = 86_400;
+
+pub const SOURCE_STATUS_PENDING: &str = "pending";
+pub const SOURCE_STATUS_OK: &str = "ok";
+pub const SOURCE_STATUS_STALE: &str = "stale";
 
 /// Actions an enabled and matching filter can produce.
 pub const ACTIONS: [&str; 5] = ["tag", "flag", "alert", "block", "block_connection"];
@@ -69,6 +78,50 @@ pub struct TagName {
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Control-plane revision the filter was last mutated at.
     pub revision: i64,
+    /// Present for template_type "url" only.
+    pub source: Option<FilterSourceState>,
+    /// Set on the pattern rows a URL-sourced filter owns.
+    pub source_parent_id: Option<i64>,
+    /// Pattern rows of a URL-sourced filter, empty for every other one.
+    pub source_patterns: Vec<SourcePattern>,
+}
+
+/// Where a URL-sourced filter fetches its patterns from. The password is
+/// write-only: a read only tells that one is stored.
+#[derive(Deserialize, Serialize, utoipa::ToSchema, Clone, Debug, PartialEq, Eq)]
+pub struct FilterSource {
+    pub url: String,
+    pub interval_secs: i32,
+    pub auth_user: Option<String>,
+    pub auth_password_set: bool,
+}
+
+/// A URL-sourced filter and the state of its last fetch.
+#[derive(Deserialize, Serialize, utoipa::ToSchema, Clone, Debug, PartialEq, Eq)]
+pub struct FilterSourceState {
+    #[serde(flatten)]
+    pub source: FilterSource,
+    /// pending | ok | stale. stale keeps the last good revision.
+    pub status: String,
+    /// Version of the document that is installed, when one ever was.
+    pub version: Option<i64>,
+    pub generated_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_ok_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_attempt_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Why the last attempt failed; never the document body.
+    pub last_error: Option<String>,
+    pub pattern_count: i32,
+}
+
+/// One pattern row owned by a URL-sourced filter.
+#[derive(Deserialize, Serialize, utoipa::ToSchema, Clone, Debug, PartialEq, Eq)]
+pub struct SourcePattern {
+    pub id: i64,
+    /// regex | substr
+    pub template_type: String,
+    pub template: String,
+    pub enabled: bool,
+    pub revision: i64,
 }
 
 /// Create/update input. `special_type` is legacy input kept for older
@@ -113,6 +166,16 @@ pub struct TagNameCreate {
     pub threshold_block_secs: Option<i32>,
     #[serde(default)]
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Valid only with template_type "url".
+    #[serde(default)]
+    pub source_url: Option<String>,
+    #[serde(default)]
+    pub source_interval_secs: Option<i32>,
+    #[serde(default)]
+    pub source_auth_user: Option<String>,
+    /// Write-only: absent keeps the stored password, "" removes it.
+    #[serde(default)]
+    pub source_auth_password: Option<String>,
 }
 
 fn default_direction() -> String {

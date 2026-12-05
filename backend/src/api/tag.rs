@@ -20,9 +20,41 @@ fn tag_service_error_response(
     }
 }
 
+pub(crate) mod filter_source;
 pub(crate) mod tag_dto;
 pub(crate) mod tag_repository;
 pub(crate) mod tag_service;
+
+/// Push a changed filter and its pattern rows to the analyzers at once;
+/// the periodic ConfigSync converges whatever this could not deliver.
+async fn publish_update(updater: &UpdateAgent, update: &tag_repository::TagUpdate) {
+    let wire_id = u64::try_from(update.tag.id).unwrap_or_default();
+    if update.tag.template_type != "url"
+        && let Err(e) = updater
+            .update_filter(wire_id, update.tag.clone().into())
+            .await
+    {
+        log::error!("Failed to send update: {}", e);
+    }
+    for child in &update.children {
+        let id = u64::try_from(child.id).unwrap_or_default();
+        if let Err(e) = updater.update_filter(id, child.clone().into()).await {
+            log::error!("Failed to send update: {}", e);
+        }
+    }
+    for id in &update.removed_children {
+        if let Err(e) = updater
+            .remove_filter(u64::try_from(*id).unwrap_or_default())
+            .await
+        {
+            log::error!("Failed to send update: {}", e);
+        }
+    }
+}
+
+fn is_url(tag: &TagName) -> bool {
+    tag.template_type == "url"
+}
 
 use crate::api::tag::tag_dto::TagNameCreate;
 
@@ -160,9 +192,12 @@ async fn create_tag_name(
             // The revision bump inside the transaction already schedules
             // fresh agent snapshots (heartbeat-driven); this publish gives
             // analyzers the new filter immediately. A failed publish stays
-            // visible as pending sync, never a rollback.
+            // visible as pending sync, never a rollback. A URL-sourced
+            // filter has no pattern yet; the refresher publishes its rows.
             let id = u64::try_from(created_tag.id).unwrap_or_default();
-            if let Err(e) = updater.add_filter(created_tag.clone().into(), id).await {
+            if !is_url(&created_tag)
+                && let Err(e) = updater.add_filter(created_tag.clone().into(), id).await
+            {
                 log::error!("Failed to send update: {}", e);
             }
             Ok(HttpResponse::Ok().json(created_tag))
@@ -193,12 +228,9 @@ async fn update_tag_name(
     let id = path.into_inner().0;
     let tag_name = tag_name.into_inner();
     match tag_service.update_tag_name(id, tag_name).await {
-        Ok(updated_tag) => {
-            let id = u64::try_from(updated_tag.id).unwrap_or_default();
-            if let Err(e) = updater.update_filter(id, updated_tag.clone().into()).await {
-                log::error!("Failed to send update: {}", e);
-            }
-            Ok(HttpResponse::Ok().json(updated_tag))
+        Ok(updated) => {
+            publish_update(updater.get_ref(), &updated).await;
+            Ok(HttpResponse::Ok().json(updated.tag))
         }
         Err(e) => Ok(tag_service_error_response(e)),
     }
@@ -339,13 +371,21 @@ async fn set_tag_name_enabled(
 ) -> Result<impl Responder, actix_web::error::Error> {
     let id = path.into_inner().0;
     match tag_service.set_tag_name_enabled(id, body.enabled).await {
-        Ok(_) => {
+        Ok((_, children)) => {
             // Re-publish the full definition so consumers swap the whole
             // entry (revision bump rides the periodic sync; the FilterUpdate
             // gives analyzers the change immediately).
-            if let Ok(tag) = tag_service.get_tag_name_by_id(id).await {
+            if let Ok(tag) = tag_service.get_tag_name_by_id(id).await
+                && !is_url(&tag)
+            {
                 let wire_id = u64::try_from(id).unwrap_or_default();
-                if let Err(e) = updater.update_filter(wire_id, tag.clone().into()).await {
+                if let Err(e) = updater.update_filter(wire_id, tag.into()).await {
+                    log::error!("Failed to send update: {}", e);
+                }
+            }
+            for child in children {
+                let wire_id = u64::try_from(child.id).unwrap_or_default();
+                if let Err(e) = updater.update_filter(wire_id, child.into()).await {
                     log::error!("Failed to send update: {}", e);
                 }
             }

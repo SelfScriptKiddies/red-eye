@@ -90,6 +90,9 @@ pub async fn agent_filter_projection(
                 agent_targets_global: row.agents_all,
                 service_ids,
                 agent_ids: Vec::new(),
+                source: None,
+                source_parent_id: None,
+                source_patterns: Vec::new(),
                 threshold_count: None,
                 threshold_window_secs: None,
                 threshold_group_by: None,
@@ -331,7 +334,7 @@ pub async fn sync_block_filters(
             return;
         }
     };
-    let tags = match tag_service.get_all_tag_names().await {
+    let tags = match tag_service.get_all_tag_rows().await {
         Ok(t) => t,
         Err(e) => {
             error!(

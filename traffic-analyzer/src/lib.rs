@@ -70,6 +70,8 @@ struct FilterModelRow {
 /// Load the full unified filter model (spec + explicit targets) from the
 /// tag_name tables. Returns one FilterSpec per row; rows this build cannot
 /// interpret faithfully (unknown action, bad CIDR) are skipped and logged.
+/// The url rows are containers without a matcher: their pattern rows load
+/// like any other filter.
 async fn load_filter_specs_from_db(db: &db::DB) -> Vec<filters::spec::FilterSpec> {
     let rows = sqlx::query_as::<_, FilterModelRow>(
         "SELECT id, name, template_type, template, direction, action, enabled, \
@@ -79,7 +81,7 @@ async fn load_filter_specs_from_db(db: &db::DB) -> Vec<filters::spec::FilterSpec
          CASE WHEN expires_at IS NULL THEN NULL \
               ELSE (EXTRACT(EPOCH FROM expires_at) * 1000)::BIGINT END AS expires_at_ms, \
          revision \
-         FROM tag_name ORDER BY name",
+         FROM tag_name WHERE template_type <> 'url' ORDER BY name",
     )
     .fetch_all(db.pool())
     .await;
