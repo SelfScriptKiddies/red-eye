@@ -54,7 +54,7 @@ pub fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "search_streams",
-            description: "Keyset-paginated stream search. from_secs and to_secs are RELATIVE seconds back from now (from_secs=7200 is the last two hours). For a window in the past page with cursor_time (absolute unix seconds) and cursor_id (stream id) copied from the last row of the previous page. limit is 1..100, default 20. Results carry service_name and url. Start from an event or a search hit; never page through every stream.",
+            description: "Keyset-paginated stream search by metadata: tag, service, agent, address, favorite. from_secs and to_secs are RELATIVE seconds back from now (from_secs=7200 is the last two hours). For a window in the past page with cursor_time (absolute unix seconds) and cursor_id (stream id) copied from the last row of the previous page. limit is 1..100, default 20. Items are metadata only (service_name, ports, packet counts): no payload. Start from an event or a search hit; never page through every stream.",
             class: ToolClass::ReadOnly,
             schema: json!({
                 "type": "object",
@@ -77,7 +77,7 @@ pub fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "search_text",
-            description: "ASCII substring search over packet payloads, case-insensitive, 3 to 128 printable ascii characters. from_secs and to_secs are RELATIVE seconds back from now; the window is at most five minutes; limit 1..100, default 50. Every hit carries packet_id, stream_id, service_name, timestamp, a 60-character snippet and url. direction is orig (out: leaving our machine) or dest (in: arriving at our machine). Start from an event or a search hit; page hits with cursor_time/cursor_id copied from the last row; never page streams.",
+            description: "ASCII substring search over packet payloads, case-insensitive, 3 to 128 printable ascii characters. from_secs and to_secs are RELATIVE seconds back from now; without them the window is the last 60 seconds; the window is at most five minutes. limit 1..100, default 50. Every hit carries packet_id, stream_id, service_name, timestamp, a 60-character snippet and url: triage from the hits and open only the streams that matter. direction is orig (out: leaving our machine) or dest (in: arriving at our machine). A common needle over a wide window times out; the 503 answer says how to narrow it, and service_name or service_id comes first. Page hits with cursor_time/cursor_id copied from the last row; never page streams.",
             class: ToolClass::ReadOnly,
             schema: json!({
                 "type": "object",
@@ -96,7 +96,7 @@ pub fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "search_http",
-            description: "Search parsed HTTP messages by a header name (the message must carry it; ascii case-insensitive), by a path substring (case-insensitive), by an exact status code or by a status class; at least one of header, path, status, status_class is required. from_secs and to_secs are RELATIVE seconds back from now; the window is at most five minutes; limit 1..100, default 50. Items carry message_id, stream_id, packet_id, method, path, status_code and url. Start from an event or a search hit; never page streams.",
+            description: "Search parsed HTTP messages by a header name (the message must carry it; ascii case-insensitive), by a path substring (case-insensitive), by an exact status code or by a status class; at least one of header, path, status, status_class is required. from_secs and to_secs are RELATIVE seconds back from now; without them the window is the last 60 seconds; the window is at most five minutes. limit 1..100, default 50. Items carry message_id, stream_id, packet_id, method, path, status_code, url and an excerpt (the headers worth a first look and the body start): triage from the answer and call get_stream_messages only for the streams that matter. Start from an event or a search hit; never page streams.",
             class: ToolClass::ReadOnly,
             schema: json!({
                 "type": "object",
@@ -114,7 +114,7 @@ pub fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "search_grpc",
-            description: "Search parsed gRPC messages by a method name substring or a substring over the decoded body JSON, case-insensitive; exactly one of method/message is required. from_secs and to_secs are RELATIVE seconds back from now; the window is at most five minutes; limit 1..100, default 50. Items carry message_id, stream_id, grpc_service, method and url. Start from an event or a search hit; never page streams.",
+            description: "Search parsed gRPC messages by a method name substring or a substring over the decoded body JSON, case-insensitive; exactly one of method/message is required. from_secs and to_secs are RELATIVE seconds back from now; without them the window is the last 60 seconds; the window is at most five minutes. limit 1..100, default 50. Items carry message_id, stream_id, grpc_service, method, url and the decoded body start: call get_stream_messages only for the streams that matter. Start from an event or a search hit; never page streams.",
             class: ToolClass::ReadOnly,
             schema: json!({
                 "type": "object",
@@ -130,13 +130,13 @@ pub fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "list_tags",
-            description: "Tag definitions: id, name, template_type and action; a name goes into search_streams tag_name. Start from an event or a search; never page streams.",
+            description: "Tag definitions only, one entry per name: id, name, template_type and action; a url filter also shows patterns and source.status (ok, pending or stale with last_error). A name goes into search_streams tag_name. Definitions carry no hits: to see what a tag matched use search_streams or search_text, never one stream per call.",
             class: ToolClass::ReadOnly,
             schema: json!({"type": "object", "properties": {}}),
         },
         ToolDef {
             name: "get_stream_summary",
-            description: "Tuple, service, agent, counts, tags, favorite and segment metadata (segment_index, segment_count, next_segment_id, prev_segment_id) plus the latest JEV verdict and triage state for one stream. No payloads.",
+            description: "Tuple, service, agent, counts, tags, favorite and segment metadata (segment_index, segment_count, next_segment_id, prev_segment_id) plus the latest JEV verdict and triage state for one stream. No payloads. A search hit already carries what a first look needs: call this for one stream when its segments or verdicts matter, and get_stream_messages directly otherwise.",
             class: ToolClass::ReadOnly,
             schema: json!({
                 "type": "object",
@@ -779,7 +779,7 @@ fn wrap(r: Result<Value, crate::backend::BackendError>) -> Result<Value, String>
         Ok(v) => Ok(v),
         Err(crate::backend::BackendError::NotFound) => Err("not found".to_string()),
         Err(crate::backend::BackendError::Rejected { status, message }) => {
-            Err(format!("rejected by backend ({}): {}", status, message))
+            Err(format!("backend answered {}: {}", status, message))
         }
         Err(crate::backend::BackendError::TokenRejected) => Err("token rejected".to_string()),
         Err(e) => Err(format!(
