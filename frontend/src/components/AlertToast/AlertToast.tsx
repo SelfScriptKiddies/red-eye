@@ -50,7 +50,7 @@ export default function AlertToast() {
                     pushToast(
                         alert.tag_name,
                         `стрим #${alert.stream_id}: пакет #${alert.packet_id}`,
-                        `/packets?stream=${alert.stream_id}`
+                        `/packets?streams=${alert.stream_id}`
                     );
                     return;
                 }
@@ -61,7 +61,7 @@ export default function AlertToast() {
                     pushToast(
                         data.attack_class,
                         `JEV: стрим #${data.stream_id}: ревизия до пакета #${data.last_packet_id}`,
-                        `/packets?stream=${data.stream_id}&verdict=${data.verdict_id}`
+                        `/packets?streams=${data.stream_id}&verdict=${data.verdict_id}`
                     );
                     return;
                 }
@@ -72,7 +72,7 @@ export default function AlertToast() {
                     pushToast(
                         `SOC: ${data.verdict}`,
                         `стрим #${data.stream_id}: ревизия #${data.stream_revision}, conf ${Math.round(data.confidence * 100)}%`,
-                        `/packets?stream=${data.stream_id}&result=${data.result_id}`
+                        `/packets?streams=${data.stream_id}&result=${data.result_id}`
                     );
                 }
             },

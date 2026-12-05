@@ -132,6 +132,9 @@ export function PacketsPage() {
     const [tagColors, setTagColors] = useState({});
     const [servicesLoaded, setServicesLoaded] = useState(false);
     const [tagsLoaded, setTagsLoaded] = useState(false);
+    // Set once each catalog answer arrived, empty or not: a stand without
+    // filters has an empty tag catalog, and the route boot must not wait.
+    const [catalogsArrived, setCatalogsArrived] = useState({ services: false, tags: false });
     const [usedTags, setUsedTags] = useState([]);
     const [usedServices, setUsedServices] = useState([]);
     const [filterMode, setFilterMode] = useState<'and' | 'or'>('and');
@@ -267,21 +270,29 @@ export function PacketsPage() {
     const getServices = async () => {
         if (servicesLoaded) return;
         setServicesLoaded(true);
-        const data = await apiFetch<any[]>("/api/service");
-        if (data) setServices(Object.values(data));
+        try {
+            const data = await apiFetch<any[]>("/api/service");
+            if (data) setServices(Object.values(data));
+        } finally {
+            setCatalogsArrived(prev => ({ ...prev, services: true }));
+        }
     };
     const getTags = async () => {
         if (tagsLoaded) return;
         setTagsLoaded(true);
-        const data = await apiFetch<any[]>("/api/tag/names");
-        if (data) {
-            const tagsData = Object.values(data) as any[];
-            setTags(tagsData as any);
-            const colorMap = {};
-            tagsData.forEach((tag: any) => {
-                colorMap[tag.name] = tag.color;
-            });
-            setTagColors(colorMap);
+        try {
+            const data = await apiFetch<any[]>("/api/tag/names");
+            if (data) {
+                const tagsData = Object.values(data) as any[];
+                setTags(tagsData as any);
+                const colorMap = {};
+                tagsData.forEach((tag: any) => {
+                    colorMap[tag.name] = tag.color;
+                });
+                setTagColors(colorMap);
+            }
+        } finally {
+            setCatalogsArrived(prev => ({ ...prev, tags: true }));
         }
     };
 
@@ -408,7 +419,7 @@ export function PacketsPage() {
     const pageBootRef = useRef(false);
     useEffect(() => {
         if (isRedEyeActive || pageBootRef.current) return;
-        if (servicesArray.length === 0 || tagsArray.length === 0) return;
+        if (!catalogsArrived.services || !catalogsArrived.tags) return;
         pageBootRef.current = true;
 
         // User-Agent drill-down from the Settings drawer: the complete
@@ -439,7 +450,7 @@ export function PacketsPage() {
         } else if (ids.length > 1) {
             setTimeout(() => loadMultipleStreams(ids), 500);
         }
-    }, [isRedEyeActive, servicesArray, tagsArray, runHeaderSearch, handleStreamClick, loadMultipleStreams]);
+    }, [isRedEyeActive, servicesArray, tagsArray, catalogsArrived, runHeaderSearch, handleStreamClick, loadMultipleStreams]);
 
     // Search narrows to the service filter only when one is active;
     // usedServices holds id strings (ServiceCard emits data-service=id).
