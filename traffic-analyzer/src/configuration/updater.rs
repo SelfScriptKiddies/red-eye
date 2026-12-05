@@ -1,7 +1,7 @@
 use crate::cache;
 use crate::configuration::ApplicationConfig;
 use crate::message_broker::create_consumer;
-use crate::wire::{self, SettingsEnvelope, WireConfigSync};
+use crate::wire::{self, SettingsEnvelope, WireAgentConfigSnapshot, WireConfigSync};
 use anyhow::Result;
 use async_nats::{
     jetstream::{
@@ -15,6 +15,7 @@ use futures::StreamExt;
 use log::{debug, error, info, trace};
 use prost::Message as _;
 use std::collections::HashSet;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 // Wire v4: coordinated between-games upgrade; v3 producers/consumers are
@@ -342,30 +343,10 @@ impl UpdateListener {
                         Some(wire::settings_envelope::Update::ConfigSync(sync)) => {
                             apply_config_sync(sync, &cache);
                         }
-                        // Per-agent snapshots feed the machine-IP registry:
-                        // the packet consumer resolves direction per agent
-                        // from it (choice documented in cache.rs). Only the
-                        // network section is needed here; the service set
-                        // for analyzers arrives via ConfigSync.
+                        // The analyzer needs the machine IP for direction and
+                        // the service set to tell same-port services apart.
                         Some(wire::settings_envelope::Update::AgentSnapshot(snapshot)) => {
-                            if let Some(network) = &snapshot.network {
-                                if let Ok(machine_ip) = network.machine_ip.parse() {
-                                    cache.set_agent_network(
-                                        &snapshot.agent_id,
-                                        machine_ip,
-                                        snapshot.revision,
-                                    );
-                                    debug!(
-                                        "Registry updated: agent '{}' machine_ip={} revision={}",
-                                        snapshot.agent_id, network.machine_ip, snapshot.revision
-                                    );
-                                } else {
-                                    debug!(
-                                        "Snapshot for agent '{}' carries unparseable machine_ip, ignored",
-                                        snapshot.agent_id
-                                    );
-                                }
-                            }
+                            apply_agent_snapshot(snapshot, &cache);
                         }
                         None => {
                             error!("Settings update envelope carries no update variant");
@@ -387,6 +368,37 @@ impl UpdateListener {
         }
         Ok(())
     }
+}
+
+fn apply_agent_snapshot(snapshot: WireAgentConfigSnapshot, cache: &cache::Cache) {
+    let mut machine_ip = None;
+    if let Some(network) = &snapshot.network {
+        match network.machine_ip.parse::<IpAddr>() {
+            Ok(parsed) => machine_ip = Some(parsed),
+            Err(_) => debug!(
+                "Snapshot for agent '{}' carries unparseable machine_ip, keeping the known one",
+                snapshot.agent_id
+            ),
+        }
+    }
+    let service_ids: HashSet<usize> = snapshot
+        .services
+        .iter()
+        .filter_map(|service| usize::try_from(service.id).ok())
+        .collect();
+    debug!(
+        "Agent snapshot: agent '{}' machine_ip={:?} services={} revision={}",
+        snapshot.agent_id,
+        machine_ip,
+        service_ids.len(),
+        snapshot.revision
+    );
+    cache.apply_agent_state(
+        &snapshot.agent_id,
+        machine_ip,
+        Some(service_ids),
+        snapshot.revision,
+    );
 }
 
 fn service_op(op: wire::WireServiceOp) -> Option<(usize, dto::Service)> {
@@ -507,6 +519,37 @@ mod tests {
         cache.services.write().unwrap().insert(id, service);
     }
 
+    fn agent_snapshot(
+        revision: u64,
+        machine_ip: Option<&str>,
+        service_ids: &[u64],
+    ) -> WireAgentConfigSnapshot {
+        WireAgentConfigSnapshot {
+            revision,
+            agent_id: "a1".into(),
+            network: machine_ip.map(|ip| wire::WireAgentNetworkSettings {
+                interface: "eth0".into(),
+                machine_ip: ip.into(),
+            }),
+            services: service_ids
+                .iter()
+                .map(|id| sample_service_op(*id).service.unwrap())
+                .collect(),
+            desired_proxies: Vec::new(),
+            filters: Vec::new(),
+            blocks: Vec::new(),
+        }
+    }
+
+    /// Sorted ids so an assertion does not depend on the set's order.
+    fn stored_service_ids(cache: &cache::Cache, agent_id: &str) -> Option<Vec<usize>> {
+        cache.agent_service_ids(agent_id).map(|ids| {
+            let mut ids: Vec<usize> = ids.iter().copied().collect();
+            ids.sort_unstable();
+            ids
+        })
+    }
+
     fn cached_service_ids(cache: &cache::Cache) -> Vec<usize> {
         let mut ids: Vec<usize> = cache.services.read().unwrap().keys().copied().collect();
         ids.sort_unstable();
@@ -596,5 +639,47 @@ mod tests {
         apply_config_sync_off_thread(config_sync(&[1, 2]), &cache);
 
         assert_eq!(cached_service_ids(&cache), vec![1, 2]);
+    }
+
+    #[test]
+    fn agent_snapshot_without_network_still_records_its_service_set() {
+        let cache = cache::Cache::new(60);
+
+        apply_agent_snapshot(agent_snapshot(7, None, &[3, 9]), &cache);
+
+        assert_eq!(cache.agent_machine_ip("a1"), None);
+        assert_eq!(stored_service_ids(&cache, "a1"), Some(vec![3, 9]));
+    }
+
+    #[test]
+    fn agent_snapshot_updates_both_fields_under_one_revision_gate() {
+        let cache = cache::Cache::new(60);
+
+        apply_agent_snapshot(agent_snapshot(5, Some("10.0.0.5"), &[1]), &cache);
+        assert_eq!(
+            cache.agent_machine_ip("a1"),
+            Some("10.0.0.5".parse().unwrap())
+        );
+        assert_eq!(stored_service_ids(&cache, "a1"), Some(vec![1]));
+
+        // A stale snapshot changes neither field.
+        apply_agent_snapshot(agent_snapshot(4, Some("10.9.9.9"), &[2]), &cache);
+        assert_eq!(
+            cache.agent_machine_ip("a1"),
+            Some("10.0.0.5".parse().unwrap())
+        );
+        assert_eq!(stored_service_ids(&cache, "a1"), Some(vec![1]));
+
+        // An unparseable machine IP keeps the known one; the set still moves.
+        apply_agent_snapshot(agent_snapshot(6, Some("not-an-ip"), &[4]), &cache);
+        assert_eq!(
+            cache.agent_machine_ip("a1"),
+            Some("10.0.0.5".parse().unwrap())
+        );
+        assert_eq!(stored_service_ids(&cache, "a1"), Some(vec![4]));
+
+        // No services is a real value, not a missing one.
+        apply_agent_snapshot(agent_snapshot(7, Some("10.0.0.5"), &[]), &cache);
+        assert_eq!(stored_service_ids(&cache, "a1"), Some(vec![]));
     }
 }
