@@ -19,6 +19,7 @@ pub mod wire;
 pub mod ws_aggregator;
 use crate::configuration::init;
 use log::{debug, error, info};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Load proto files from DB and populate the proto_schemas cache.
@@ -376,8 +377,75 @@ async fn warm_agent_registry_from_db(db: &db::DB, cache: &cache::Cache) {
         }
     };
 
-    let mut registered = 0;
+    // An in-sync agent gets no new snapshot after an analyzer restart,
+    // so the service sets have to come from the DB like the machine IPs.
+    let bindings = load_agent_service_bindings(db).await;
     let row_count = rows.len();
+    let registered = apply_agent_registry_rows(cache, rows, bindings.as_ref());
+    info!(
+        "Loaded {} agent machine IPs from DB into registry ({} rows)",
+        registered, row_count
+    );
+}
+
+/// Global services and explicit assignments, the inputs of the service
+/// set the backend puts into an agent's snapshot.
+struct AgentServiceBindings {
+    global_ids: Vec<i64>,
+    assignments: Vec<(String, i64)>,
+}
+
+async fn load_agent_service_bindings(db: &db::DB) -> Option<AgentServiceBindings> {
+    let global_ids = sqlx::query_scalar::<_, i64>("SELECT id FROM service WHERE is_global")
+        .fetch_all(db.pool())
+        .await;
+    let assignments =
+        sqlx::query_as::<_, (String, i64)>("SELECT agent_id, service_id FROM agent_service")
+            .fetch_all(db.pool())
+            .await;
+    match (global_ids, assignments) {
+        (Ok(global_ids), Ok(assignments)) => Some(AgentServiceBindings {
+            global_ids,
+            assignments,
+        }),
+        (Err(e), _) | (_, Err(e)) => {
+            error!(
+                "Failed to load agent service sets from DB (keeping previous sets): {}",
+                e
+            );
+            None
+        }
+    }
+}
+
+/// The service set the backend puts into an agent's snapshot: the
+/// global services plus the agent's explicit assignments.
+fn agent_service_set(
+    agent_id: &str,
+    global_ids: &[i64],
+    assignments: &[(String, i64)],
+) -> HashSet<usize> {
+    let mut ids: HashSet<usize> = global_ids
+        .iter()
+        .filter_map(|id| usize::try_from(*id).ok())
+        .collect();
+    ids.extend(
+        assignments
+            .iter()
+            .filter(|(owner, _)| owner == agent_id)
+            .filter_map(|(_, id)| usize::try_from(*id).ok()),
+    );
+    ids
+}
+
+/// Registry entries built from agent_config rows, extracted so the
+/// warm-up semantics are unit-testable without a database.
+fn apply_agent_registry_rows(
+    cache: &cache::Cache,
+    rows: Vec<(String, Option<String>, Option<String>, i64)>,
+    bindings: Option<&AgentServiceBindings>,
+) -> usize {
+    let mut registered = 0;
     for (agent_id, override_ip, reported_ip, revision) in rows {
         let value = override_ip
             .or_else(|| reported_ip.clone())
@@ -385,13 +453,15 @@ async fn warm_agent_registry_from_db(db: &db::DB, cache: &cache::Cache) {
         let Ok(machine_ip) = value.parse() else {
             continue;
         };
-        cache.apply_agent_state(&agent_id, Some(machine_ip), None, revision.max(0) as u64);
+        cache.apply_agent_state(
+            &agent_id,
+            Some(machine_ip),
+            bindings.map(|b| agent_service_set(&agent_id, &b.global_ids, &b.assignments)),
+            revision.max(0) as u64,
+        );
         registered += 1;
     }
-    info!(
-        "Loaded {} agent machine IPs from DB into registry ({} rows)",
-        registered, row_count
-    );
+    registered
 }
 
 /// Bounded interval between reconciliation passes.
@@ -823,5 +893,89 @@ mod tests {
             .is_none(),
             "unknown action must not map"
         );
+    }
+
+    /// The warm-up must rebuild what the backend puts into a snapshot:
+    /// the global services plus the agent's own assignments.
+    #[test]
+    fn agent_service_set_is_globals_plus_own_assignments() {
+        let assignments = vec![
+            ("a1".to_string(), 4),
+            ("a2".to_string(), 5),
+            ("a1".to_string(), 6),
+        ];
+        let globals = [1i64, 2];
+
+        let a1 = agent_service_set("a1", &globals, &assignments);
+        assert_eq!(a1, [1usize, 2, 4, 6].into_iter().collect());
+
+        // An agent without assignments still gets the global services.
+        let a3 = agent_service_set("a3", &globals, &assignments);
+        assert_eq!(a3, [1usize, 2].into_iter().collect());
+
+        // No globals and no assignments is a real empty set.
+        assert!(agent_service_set("a3", &[], &[]).is_empty());
+    }
+
+    fn ids(values: &[usize]) -> Option<HashSet<usize>> {
+        Some(values.iter().copied().collect())
+    }
+
+    fn stored(cache: &cache::Cache, agent_id: &str) -> Option<HashSet<usize>> {
+        cache.agent_service_ids(agent_id).as_deref().cloned()
+    }
+
+    #[test]
+    fn warm_up_rows_carry_machine_ip_and_service_set() {
+        let cache = cache::Cache::new(60);
+        let bindings = AgentServiceBindings {
+            global_ids: vec![1],
+            assignments: vec![("a1".to_string(), 4)],
+        };
+        let rows = vec![
+            ("a1".to_string(), None, Some("10.0.0.5".into()), 3),
+            (
+                "a2".to_string(),
+                Some("10.0.0.6".into()),
+                Some("10.0.0.7".into()),
+                2,
+            ),
+            ("a3".to_string(), None, Some("garbage".into()), 2),
+        ];
+
+        let registered = apply_agent_registry_rows(&cache, rows, Some(&bindings));
+
+        assert_eq!(registered, 2);
+        assert_eq!(
+            cache.agent_machine_ip("a1"),
+            Some("10.0.0.5".parse().unwrap())
+        );
+        assert_eq!(stored(&cache, "a1"), ids(&[1, 4]));
+
+        // An agent without assignments keeps the global services.
+        assert_eq!(
+            cache.agent_machine_ip("a2"),
+            Some("10.0.0.6".parse().unwrap())
+        );
+        assert_eq!(stored(&cache, "a2"), ids(&[1]));
+
+        // An unparseable address keeps the agent out of the registry.
+        assert_eq!(cache.agent_machine_ip("a3"), None);
+        assert_eq!(cache.agent_service_ids("a3"), None);
+    }
+
+    #[test]
+    fn warm_up_without_service_bindings_keeps_the_previous_sets() {
+        let cache = cache::Cache::new(60);
+        cache.apply_agent_state("a1", None, Some([9].into_iter().collect()), 1);
+        let rows = vec![("a1".to_string(), None, Some("10.0.0.5".into()), 1)];
+
+        apply_agent_registry_rows(&cache, rows, None);
+
+        assert_eq!(
+            cache.agent_machine_ip("a1"),
+            Some("10.0.0.5".parse().unwrap())
+        );
+        assert_eq!(stored(&cache, "a1"), ids(&[9]));
     }
 }
