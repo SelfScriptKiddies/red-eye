@@ -56,7 +56,7 @@ export function AiVerdictPanel({ streamId }: { streamId: number }) {
         setDetail(null);
         load();
 
-        // Deep link: /packets?stream=N&verdict=V opens that revision.
+        // Deep link: /packets?streams=N&verdict=V opens that revision.
         const verdictParam = new URLSearchParams(window.location.search).get('verdict');
         if (verdictParam) {
             const vid = parseInt(verdictParam, 10);
