@@ -1,7 +1,7 @@
 use crate::batch_flusher::{
     GrpcMessageData, HttpMessageData, NatsEventData, ProcessedPacket, ShardedBatchSender,
 };
-use crate::cache::streams::StreamsCache;
+use crate::cache::streams::{CachedStream, FlowKey, FlowState};
 use crate::cache::Cache;
 use crate::configuration::updater::dto::TransportProto;
 use crate::configuration::ApplicationConfig;
@@ -16,7 +16,6 @@ use std::io::Error;
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Direction {
@@ -91,9 +90,10 @@ where
 fn resolve_service_for_agent(
     cache: &Cache,
     packet: &PacketInfo,
-    context: &PacketContext,
+    agent_id: &str,
+    machine_ip: IpAddr,
 ) -> ServiceMatch {
-    let agent_services = cache.agent_service_ids(&context.agent_id);
+    let agent_services = cache.agent_service_ids(agent_id);
     let services = cache.services.read().unwrap();
     resolve_service_match(
         services
@@ -104,7 +104,7 @@ fn resolve_service_for_agent(
             })
             .map(|(id, s)| (*id, s)),
         packet,
-        context.machine_ip,
+        machine_ip,
     )
 }
 
@@ -143,17 +143,6 @@ impl PacketProcessor {
         }
     }
 
-    /// Service matching by transport protocol + port, direction by the
-    /// agent's machine IP. Returns the first match in id order for the
-    /// concrete case; the wildcard case additionally detects ambiguity.
-    fn find_service_and_direction(
-        &self,
-        packet: &PacketInfo,
-        context: &PacketContext,
-    ) -> ServiceMatch {
-        resolve_service_for_agent(&self.cache, packet, context)
-    }
-
     /// Direction-normalized 4-tuple: src is always the local machine's side,
     /// so both directions of one connection map onto the same tuple.
     fn normalized_tuple(packet: &PacketInfo, direction: &Direction) -> (String, u16, String, u16) {
@@ -173,24 +162,6 @@ impl PacketProcessor {
         }
     }
 
-    fn tuple_key(packet: &PacketInfo, direction: &Direction) -> String {
-        let (src_ip, src_port, dst_ip, dst_port) = Self::normalized_tuple(packet, direction);
-        StreamsCache::format_key(&src_ip, src_port, &dst_ip, dst_port)
-    }
-
-    /// Pure decision for the TCP SYN lifecycle: does a plain SYN on this
-    /// tuple open a NEW stream?
-    ///
-    /// A plain SYN retransmission (SYN seen, no data yet, stream already
-    /// cached) must reuse the stream the first SYN created; without this
-    /// every dropped-SYN retransmit would fork a duplicate stream.
-    /// A plain SYN after the tuple carried data (or after a close) opens a
-    /// new connection — previously the tuple kept merging traffic from all
-    /// its connections into one forever-growing stream.
-    fn should_start_new_stream(is_syn: bool, syn_pending: bool, has_cached_stream: bool) -> bool {
-        is_syn && !(syn_pending && has_cached_stream)
-    }
-
     /// Would the incoming packet push this starred segment past its byte
     /// limit? Unstarred streams never rotate (tracker miss).
     fn rotation_needed(&self, stream_id: usize, incoming_bytes: usize) -> bool {
@@ -203,12 +174,13 @@ impl PacketProcessor {
     /// the old segment keeps accepting packets (bounded over-limit growth).
     async fn rotate_segment(
         &self,
-        old_id: usize,
+        key: &FlowKey,
+        stream: CachedStream,
         packet: &PacketInfo,
         direction: &Direction,
         service_id: usize,
-        agent_id: &str,
     ) -> Result<usize, Error> {
+        let old_id = stream.id;
         let (src_ip, src_port, dst_ip, dst_port) = Self::normalized_tuple(packet, direction);
         let outcome = self
             .db
@@ -221,14 +193,18 @@ impl PacketProcessor {
                 &packet.protocol,
                 service_id,
                 packet.timestamp_seconds as i64,
-                Some(agent_id),
+                Some(&key.agent_id),
             )
             .await;
         match outcome {
             Ok(Some(new_id)) => {
-                self.cache
-                    .streams
-                    .insert(&src_ip, src_port, &dst_ip, dst_port, new_id);
+                self.cache.streams.insert(
+                    key,
+                    CachedStream {
+                        id: new_id,
+                        ..stream
+                    },
+                );
                 let total = metrics::FAVORITE_ROTATIONS.fetch_add(1, Ordering::Relaxed) + 1;
                 metrics::rate_limited_log("favorite-rotation", total, || {
                     format!(
@@ -257,66 +233,37 @@ impl PacketProcessor {
 
     async fn find_stream_id(
         &self,
+        key: &FlowKey,
         packet: &PacketInfo,
         direction: &Direction,
         service_id: usize,
-        agent_id: &str,
     ) -> Result<usize, Error> {
-        let (src_ip, src_port, dst_ip, dst_port) = Self::normalized_tuple(packet, direction);
-        let key = StreamsCache::format_key(&src_ip, src_port, &dst_ip, dst_port);
-
-        // TCP lifecycle: a plain SYN starts a new connection on this tuple.
-        if matches!(packet.protocol, Protocol::TCP)
-            && ethernet::tcp_is_new_connection_syn(packet.tcp_flags)
-        {
-            let tuple = (src_ip, src_port, dst_ip, dst_port);
-            return self
-                .start_new_stream(&tuple, packet, service_id, agent_id)
-                .await;
-        }
-
-        // Lock-free fast path: cached stream that needs no rotation. A
-        // starred segment at its byte limit falls through to the locked
-        // path below (the lock also serializes concurrent rotations).
-        if let Some(id) = self.cache.streams.get_by_key(&key) {
-            if !self.rotation_needed(id, packet.payload.len()) {
-                return Ok(id);
-            }
-        }
-
-        // Per-key lock for stream creation and rotation (prevents duplicates)
-        let lock = self
-            .cache
-            .stream_locks
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone();
-
-        let _guard = lock.lock().await;
-
-        // Re-check after lock: another task may have created or rotated the
-        // segment for this tuple meanwhile.
-        let mut stream_id = self.cache.streams.get_by_key(&key);
-
-        // Try database
-        if stream_id.is_none() {
-            if let Some(id) = self
-                .db
-                .get_stream_id(&src_ip, src_port, &dst_ip, dst_port)
-                .await
-            {
-                self.cache
-                    .streams
-                    .insert(&src_ip, src_port, &dst_ip, dst_port, id);
-                stream_id = Some(id);
-            }
-        }
-
-        // Create new stream
-        let stream_id = match stream_id {
-            Some(id) => id,
-            None => {
+        let state = self.cache.streams.state(key);
+        let stream = if let Some(FlowState::Open(stream)) = state {
+            stream
+        } else {
+            let (src_ip, src_port, dst_ip, dst_port) = Self::normalized_tuple(packet, direction);
+            // A captured SYN must open a new row, including when a previous
+            // insert failed and the retired row is still active in PostgreSQL.
+            let (stored_id, opening_syn) = if let Some(FlowState::Opening(dir, seq)) = state {
+                (None, Some((dir, seq)))
+            } else {
                 let id = self
+                    .db
+                    .get_stream_id(
+                        &src_ip,
+                        src_port,
+                        &dst_ip,
+                        dst_port,
+                        &packet.protocol,
+                        &key.agent_id,
+                    )
+                    .await;
+                (id, None)
+            };
+            let id = match stored_id {
+                Some(id) => id,
+                None => self
                     .db
                     .create_stream(
                         &src_ip,
@@ -327,106 +274,47 @@ impl PacketProcessor {
                         &packet.ip_version,
                         service_id,
                         packet.timestamp_seconds as i64,
-                        Some(agent_id),
+                        Some(&key.agent_id),
                         None,
                     )
                     .await
-                    .map_err(|e| Error::other(format!("Stream creation failed: {:?}", e)))?;
-
-                self.cache
-                    .streams
-                    .insert(&src_ip, src_port, &dst_ip, dst_port, id);
-                id
-            }
+                    .map_err(|e| Error::other(format!("Stream creation failed: {e:?}")))?,
+            };
+            let stream = CachedStream { id, opening_syn };
+            self.cache.streams.insert(key, stream);
+            stream
         };
 
-        // Rotation decision under the same lock: concurrent packets of the
-        // tuple cannot both rotate; the loser re-reads the cache and lands
-        // in the fresh continuation. All later packets take the fast path.
-        if self.rotation_needed(stream_id, packet.payload.len()) {
+        if self.rotation_needed(stream.id, packet.payload.len()) {
             return self
-                .rotate_segment(stream_id, packet, direction, service_id, agent_id)
+                .rotate_segment(key, stream, packet, direction, service_id)
                 .await;
         }
-
-        Ok(stream_id)
+        Ok(stream.id)
     }
 
-    /// The row a plain SYN's fresh stream continues: the one this SYN just
-    /// retired from the tuple cache (burst race: payload may run pre-SYN).
-    fn syn_continuation(retired: Option<usize>) -> Option<usize> {
-        retired
-    }
-
-    /// Open a new stream for a plain SYN on (possibly reused) tuple:
-    /// retires the previously cached stream for the tuple (deferred
-    /// active=false flush) and creates a fresh row so connections on a
-    /// reused 4-tuple no longer merge into one stream.
-    /// `tuple` is the direction-normalized (src_ip, src_port, dst_ip, dst_port).
     async fn start_new_stream(
         &self,
-        tuple: &(String, u16, String, u16),
+        key: &FlowKey,
         packet: &PacketInfo,
+        direction: &Direction,
         service_id: usize,
-        agent_id: &str,
     ) -> Result<usize, Error> {
-        let (src_ip, src_port, dst_ip, dst_port) = tuple;
-        let key = StreamsCache::format_key(src_ip, *src_port, dst_ip, *dst_port);
-
-        // Same per-key lock as the miss path: concurrent SYNs/data for one
-        // tuple must not interleave retire/create/caches.
-        let lock = self
-            .cache
-            .stream_locks
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone();
-
-        let _guard = lock.lock().await;
-
-        // Double-check under the lock: a retransmitted plain SYN for a
-        // connection that has not carried data yet reuses its stream.
-        let syn_pending = self.cache.syn_pending(&key);
-        let cached = self.cache.streams.get_by_key(&key);
-        if !Self::should_start_new_stream(true, syn_pending, cached.is_some()) {
-            return Ok(cached.expect("syn retransmission implies a cached stream"));
+        if let Some(stream) = self.cache.streams.get(key) {
+            if stream.matches_syn(*direction, packet.tcp_sequence) {
+                return Ok(stream.id);
+            }
+            self.cache.mark_stream_closed(stream.id);
+            self.cache.clear_stream_packets(stream.id);
         }
 
-        // Retire the old connection on this tuple (deferred active=false
-        // flush); the fresh row links to it, keeping the early packets there.
-        let retired = self.cache.streams.remove_by_key(&key);
-        if let Some(old_id) = retired {
-            self.cache.mark_stream_closed(old_id);
-            self.cache.clear_stream_packets(old_id);
-        }
-
-        let stream_id = self
-            .db
-            .create_stream(
-                src_ip,
-                *src_port,
-                dst_ip,
-                *dst_port,
-                &packet.protocol,
-                &packet.ip_version,
-                service_id,
-                packet.timestamp_seconds as i64,
-                Some(agent_id),
-                Self::syn_continuation(retired),
-            )
-            .await
-            .map_err(|e| {
-                // Degradation, not failure: the SYN's stream row is missing
-                // but the next payload packet falls through to the normal
-                // miss path and creates one.
-                std::io::Error::other(format!("Stream creation on SYN failed: {:?}", e))
-            })?;
-
+        // A new connection on the same tuple starts at segment one. Only
+        // rotating a starred stream links segments of the same connection.
         self.cache
             .streams
-            .insert(src_ip, *src_port, dst_ip, *dst_port, stream_id);
-        self.cache.mark_syn_pending(&key);
-        Ok(stream_id)
+            .begin(key, *direction, packet.tcp_sequence);
+        self.find_stream_id(key, packet, direction, service_id)
+            .await
     }
 
     pub async fn process_packet(
@@ -434,10 +322,28 @@ impl PacketProcessor {
         packet: PacketInfo,
         context: &PacketContext,
     ) -> Result<(), Error> {
+        let key = FlowKey::new(&packet, Arc::from(context.agent_id.as_str()));
+        let _guard = self.cache.streams.lock_direct(&key).await;
+        self.process_flow_packet(packet, &key, context.machine_ip)
+            .await
+    }
+
+    /// The caller serializes packets for this key in arrival order.
+    pub(crate) async fn process_flow_packet(
+        &self,
+        packet: PacketInfo,
+        key: &FlowKey,
+        machine_ip: IpAddr,
+    ) -> Result<(), Error> {
         // Find service and direction. Unknown-service packets are dropped
         // immediately (never buffered): the loss is observable via the
         // aggregate counter and may trigger asynchronous reconciliation.
-        let (service_id, direction) = match self.find_service_and_direction(&packet, context) {
+        let (service_id, direction) = match resolve_service_for_agent(
+            &self.cache,
+            &packet,
+            &key.agent_id,
+            machine_ip,
+        ) {
             ServiceMatch::Found(service_id, direction) => (service_id, direction),
             ServiceMatch::Ambiguous => {
                 let dropped =
@@ -445,7 +351,7 @@ impl PacketProcessor {
                 metrics::rate_limited_log("ambiguous-direction", dropped, || {
                     format!(
                         "agent '{}': both endpoints match the same service under wildcard machine IP",
-                        context.agent_id
+                        key.agent_id
                     )
                 });
                 return Ok(());
@@ -455,7 +361,7 @@ impl PacketProcessor {
                 metrics::rate_limited_log("unknown-service", dropped, || {
                     format!(
                         "agent '{}': no service covers {} port {}",
-                        context.agent_id, packet.dst_ip, packet.dst_port
+                        key.agent_id, packet.dst_ip, packet.dst_port
                     )
                 });
                 return Ok(());
@@ -467,54 +373,43 @@ impl PacketProcessor {
             service_id, direction
         );
 
-        // TCP lifecycle (flags absent/UDP -> same behavior as before).
         let is_tcp = matches!(packet.protocol, Protocol::TCP);
-        let is_close = is_tcp && ethernet::tcp_is_connection_close(packet.tcp_flags);
+        let is_syn = is_tcp && ethernet::tcp_is_new_connection_syn(packet.tcp_flags);
 
-        // FIN/RST: retire the tuple's stream — deferred active=false flush,
-        // no synchronous UPDATE on the hot path. The cache entry STAYS so
-        // half-close data (other direction still sending) still attributes
-        // to this stream; only a later plain SYN starts a new one.
-        if is_close {
-            let key = Self::tuple_key(&packet, &direction);
-            if let Some(stream_id) = self.cache.streams.get_by_key(&key) {
-                self.cache.mark_stream_closed(stream_id);
+        let target = if is_syn {
+            Some(
+                self.start_new_stream(key, &packet, &direction, service_id)
+                    .await?,
+            )
+        } else if packet.payload.is_empty() {
+            None
+        } else {
+            Some(
+                self.find_stream_id(key, &packet, &direction, service_id)
+                    .await?,
+            )
+        };
+        if is_tcp && ethernet::tcp_is_connection_close(packet.tcp_flags) {
+            if let Some(id) = self.cache.streams.close(key) {
+                self.cache.mark_stream_closed(id);
             }
-            self.cache.clear_syn_pending(&key);
         }
 
-        // Control-only packets (SYN/FIN/RST without payload): lifecycle only
-        // — no packet row, no filters, no L7, no NATS event.
-        if packet.payload.is_empty() {
-            if is_tcp && ethernet::tcp_is_new_connection_syn(packet.tcp_flags) {
-                let tuple = Self::normalized_tuple(&packet, &direction);
-                self.start_new_stream(&tuple, &packet, service_id, &context.agent_id)
-                    .await?;
-            }
-            return Ok(());
-        }
-
-        // Payload-bearing packet: this connection has data, so a later plain
-        // SYN on the tuple is a new connection, not a retransmission.
-        {
-            let key = Self::tuple_key(&packet, &direction);
-            self.cache.clear_syn_pending(&key);
-        }
-
-        let stream_id = self
-            .find_stream_id(&packet, &direction, service_id, &context.agent_id)
-            .await?;
+        // Control-only packets can open or close a stream without storing a packet row.
+        let stream_id = match target {
+            Some(id) if !packet.payload.is_empty() => id,
+            _ => return Ok(()),
+        };
         debug!("Stream ID: {:?}", stream_id);
         let stream_packet_count = self.cache.bump_stream_packets(stream_id);
 
         // Checking all filters (direction-aware, target-aware, OR
         // semantics: every matching filter emits its own tag) and running
         // the threshold gates for alert/block actions.
-        let machine_ip = context.machine_ip;
         let filter_ctx = crate::filters::FilterContext {
             payload: &packet.payload,
             direction,
-            agent_id: &context.agent_id,
+            agent_id: &key.agent_id,
             service_id: service_id as u64,
             stream_id: stream_id as u64,
             src_ip: packet.src_ip,
@@ -860,6 +755,7 @@ mod tests {
             ip_version: crate::ethernet::IpVersion::IPv4,
             stream_id: None,
             tcp_flags: 0,
+            tcp_sequence: 0,
             ttl: 64,
         }
     }
@@ -869,13 +765,6 @@ mod tests {
             service(1, 80, TransportProto::Tcp),
             service(2, 53, TransportProto::Udp),
         ]
-    }
-
-    fn context(agent_id: &str, machine_ip: &str) -> PacketContext {
-        PacketContext {
-            agent_id: agent_id.to_string(),
-            machine_ip: machine_ip.parse().unwrap(),
-        }
     }
 
     fn bind(cache: &Cache, agent_id: &str, machine_ip: &str, ids: &[usize], revision: u64) {
@@ -1011,18 +900,18 @@ mod tests {
         let to_a = to_machine("10.0.0.1", 8080);
         let to_b = to_machine("10.0.0.2", 8080);
         assert_eq!(
-            resolve_service_for_agent(&cache, &to_a, &context("A", "10.0.0.1")),
+            resolve_service_for_agent(&cache, &to_a, "A", "10.0.0.1".parse().unwrap()),
             ServiceMatch::Found(1, Direction::Inbound)
         );
         assert_eq!(
-            resolve_service_for_agent(&cache, &to_b, &context("B", "10.0.0.2")),
+            resolve_service_for_agent(&cache, &to_b, "B", "10.0.0.2".parse().unwrap()),
             ServiceMatch::Found(2, Direction::Inbound)
         );
 
         // Direction still comes from the agent's machine IP.
         let from_b = packet("10.0.0.2", 8080, "10.0.0.9", 40000, Protocol::TCP);
         assert_eq!(
-            resolve_service_for_agent(&cache, &from_b, &context("B", "10.0.0.2")),
+            resolve_service_for_agent(&cache, &from_b, "B", "10.0.0.2".parse().unwrap()),
             ServiceMatch::Found(2, Direction::Outbound)
         );
     }
@@ -1035,12 +924,12 @@ mod tests {
         let to_a_on_80 = to_machine("10.0.0.1", 80);
 
         assert_eq!(
-            resolve_service_for_agent(&cache, &to_a_on_80, &context("A", "10.0.0.1")),
+            resolve_service_for_agent(&cache, &to_a_on_80, "A", "10.0.0.1".parse().unwrap()),
             ServiceMatch::Unknown
         );
         // Without a known set the service is still in scope.
         assert_eq!(
-            resolve_service_for_agent(&cache, &to_a_on_80, &context("ghost", "10.0.0.1")),
+            resolve_service_for_agent(&cache, &to_a_on_80, "ghost", "10.0.0.1".parse().unwrap()),
             ServiceMatch::Found(3, Direction::Inbound)
         );
     }
@@ -1050,7 +939,7 @@ mod tests {
         let cache = shared_port_setup();
         let to_a = to_machine("10.0.0.1", 8080);
         assert_eq!(
-            resolve_service_for_agent(&cache, &to_a, &context("ghost", "10.0.0.1")),
+            resolve_service_for_agent(&cache, &to_a, "ghost", "10.0.0.1".parse().unwrap()),
             ServiceMatch::Found(1, Direction::Inbound)
         );
     }
@@ -1060,20 +949,20 @@ mod tests {
         let cache = shared_port_setup();
         let to_a = to_machine("10.0.0.1", 8080);
         assert_eq!(
-            resolve_service_for_agent(&cache, &to_a, &context("A", "10.0.0.1")),
+            resolve_service_for_agent(&cache, &to_a, "A", "10.0.0.1".parse().unwrap()),
             ServiceMatch::Found(1, Direction::Inbound)
         );
 
         bind(&cache, "A", "10.0.0.1", &[2], 2);
         assert_eq!(
-            resolve_service_for_agent(&cache, &to_a, &context("A", "10.0.0.1")),
+            resolve_service_for_agent(&cache, &to_a, "A", "10.0.0.1".parse().unwrap()),
             ServiceMatch::Found(2, Direction::Inbound)
         );
 
         // A stale snapshot must not move the agent back.
         bind(&cache, "A", "10.0.0.1", &[1], 1);
         assert_eq!(
-            resolve_service_for_agent(&cache, &to_a, &context("A", "10.0.0.1")),
+            resolve_service_for_agent(&cache, &to_a, "A", "10.0.0.1".parse().unwrap()),
             ServiceMatch::Found(2, Direction::Inbound)
         );
     }
@@ -1086,7 +975,8 @@ mod tests {
             resolve_service_for_agent(
                 &cache,
                 &to_machine("10.0.0.1", 8080),
-                &context("A", "10.0.0.1")
+                "A",
+                "10.0.0.1".parse().unwrap()
             ),
             ServiceMatch::Unknown
         );
@@ -1116,6 +1006,7 @@ mod tests {
             ip_version: crate::ethernet::IpVersion::IPv4,
             stream_id: None,
             tcp_flags: 0,
+            tcp_sequence: 0,
             ttl: 64,
         };
 
@@ -1142,59 +1033,203 @@ mod tests {
         // ...and therefore share one cache key — what a FIN from either
         // direction must invalidate.
         assert_eq!(
-            PacketProcessor::tuple_key(&response_packet, &Direction::Outbound),
-            PacketProcessor::tuple_key(&request_packet, &Direction::Inbound),
+            FlowKey::new(&response_packet, Arc::from("agent-a")),
+            FlowKey::new(&request_packet, Arc::from("agent-a")),
         );
     }
-
     #[test]
-    fn first_syn_on_fresh_tuple_opens_new_stream() {
-        // No cached stream for the tuple yet: the SYN must create one.
-        assert!(PacketProcessor::should_start_new_stream(true, false, false));
+    fn flow_identity_includes_both_endpoints_the_agent_and_the_transport() {
+        let request = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        let response = packet("192.0.2.2", 80, "192.0.2.1", 41000, Protocol::TCP);
+        let key = FlowKey::new(&request, Arc::from("a"));
+        assert_eq!(key, FlowKey::new(&response, Arc::from("a")));
+        assert_ne!(key, FlowKey::new(&request, Arc::from("b")));
+        let mut other = request.clone();
+        other.protocol = Protocol::UDP;
+        assert_ne!(key, FlowKey::new(&other, Arc::from("a")));
+        other = request;
+        other.src_port += 1;
+        assert_ne!(key, FlowKey::new(&other, Arc::from("a")));
     }
 
     #[test]
-    fn syn_after_data_opens_new_stream_and_invalidates_cache() {
-        // Tuple reused by a NEW connection (old stream cached, data already
-        // flowed so syn_pending was cleared): must NOT reuse the old stream.
-        assert!(PacketProcessor::should_start_new_stream(true, false, true));
+    fn retransmission_matches_the_opening_syn_until_close() {
+        let pkt = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        let key = FlowKey::new(&pkt, Arc::from("a"));
+        let cache = crate::cache::StreamsCache::new(60);
+        cache.insert(
+            &key,
+            CachedStream {
+                id: 7,
+                opening_syn: Some((Direction::Inbound, 42)),
+            },
+        );
+        let stream = cache.get(&key).unwrap();
+        assert!(stream.matches_syn(Direction::Inbound, 42));
+        assert!(!stream.matches_syn(Direction::Inbound, 43));
+        assert!(!stream.matches_syn(Direction::Outbound, 42));
+        assert_eq!(cache.close(&key), Some(7));
+        let closed = cache.get(&key).unwrap();
+        assert_eq!(closed.id, 7);
+        assert!(!closed.matches_syn(Direction::Inbound, 42));
     }
 
-    #[test]
-    fn syn_after_close_opens_new_stream() {
-        // FIN/RST cleared syn_pending: a following plain SYN is a new
-        // connection even though the closed stream may still be cached.
-        assert!(PacketProcessor::should_start_new_stream(true, false, true));
-    }
+    #[tokio::test]
+    #[ignore = "requires scratch PG (DATABASE_TEST_URL, Red Eye schema applied)"]
+    async fn repeated_syn_and_reused_tuple_live() {
+        use crate::batch_flusher::{spawn_flushers, FlusherOptions};
+        use config_manager::{ClapSource, ConfigInit, ConfigOption, Source};
+        use pnet::packet::tcp::TcpFlags;
 
-    #[test]
-    fn retransmitted_syn_reuses_pending_stream() {
-        // SYN seen, no data yet, stream cached: this is a retransmission —
-        // reusing the stream avoids forking duplicates per dropped SYN.
-        assert!(!PacketProcessor::should_start_new_stream(true, true, true));
-    }
+        let url = std::env::var("DATABASE_TEST_URL").expect("scratch database URL");
+        let db = DB::new(sqlx::PgPool::connect(&url).await.unwrap());
+        let cache = Arc::new(Cache::new(60));
+        let (service_id, http) = service(1, 80, TransportProto::Tcp);
+        cache.services.write().unwrap().insert(service_id, http);
+        let retention = Arc::new(RetentionTracker::new());
+        let batch = spawn_flushers(
+            1,
+            32,
+            db.clone(),
+            FlusherOptions {
+                batch_size: 8,
+                flush_interval_ms: 100,
+            },
+            cache.clone(),
+            crate::ws_aggregator::shared_aggregator(),
+            retention.clone(),
+        );
+        let config = ApplicationConfig::parse_options(
+            [ConfigOption::ExplicitSource(Source::Clap(ClapSource::None))].into(),
+        )
+        .unwrap();
+        let processor = PacketProcessor::new(
+            cache.clone(),
+            Arc::new(config),
+            db.clone(),
+            Arc::new(batch),
+            retention,
+        );
+        let context = PacketContext {
+            agent_id: format!("tcp-test-{}", uuid::Uuid::new_v4()),
+            machine_ip: "192.0.2.2".parse().unwrap(),
+        };
+        let mut syn = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        syn.tcp_flags = TcpFlags::SYN;
+        syn.tcp_sequence = 100;
+        syn.payload.clear();
+        let key = FlowKey::new(&syn, Arc::from(context.agent_id.as_str()));
 
-    #[test]
-    fn syn_pending_without_cached_stream_still_creates() {
-        // syn_pending set but the cache entry is gone (e.g. TTL eviction
-        // raced the handshake): create rather than lose the connection.
-        assert!(PacketProcessor::should_start_new_stream(true, true, false));
-    }
+        tokio::try_join!(
+            processor.process_packet(syn.clone(), &context),
+            processor.process_packet(syn.clone(), &context),
+        )
+        .unwrap();
+        let first = cache.streams.get(&key).unwrap().id;
+        processor
+            .process_packet(syn.clone(), &context)
+            .await
+            .unwrap();
+        assert_eq!(cache.streams.get(&key).unwrap().id, first);
 
-    #[test]
-    fn non_syn_packets_never_take_the_new_stream_path() {
-        assert!(!PacketProcessor::should_start_new_stream(
-            false, false, false
-        ));
-        assert!(!PacketProcessor::should_start_new_stream(false, true, true));
-    }
+        // A new handshake has its own ISN even when the first session
+        // never sent data and the capture missed its close.
+        syn.tcp_sequence += 1;
+        processor
+            .process_packet(syn.clone(), &context)
+            .await
+            .unwrap();
+        let second = cache.streams.get(&key).unwrap().id;
+        assert_ne!(first, second);
 
-    #[test]
-    fn syn_continuation_links_only_a_retired_row() {
-        // A retired row becomes the fresh row's continuation_of; no retired
-        // row means a fresh connection with no predecessor. The newer row
-        // always points at the older one (rotate_star_segment convention).
-        assert_eq!(PacketProcessor::syn_continuation(Some(41)), Some(41));
-        assert_eq!(PacketProcessor::syn_continuation(None), None);
+        let mut fin = syn.clone();
+        fin.tcp_flags = TcpFlags::FIN | TcpFlags::ACK;
+        processor.process_packet(fin, &context).await.unwrap();
+        assert_eq!(
+            cache.streams.get(&key).unwrap().id,
+            second,
+            "half-close keeps the id"
+        );
+        processor
+            .process_packet(syn.clone(), &context)
+            .await
+            .unwrap();
+        let third = cache.streams.get(&key).unwrap().id;
+        assert_ne!(second, third, "a SYN after close opens a fresh connection");
+
+        let rows: Vec<(i64, Option<i64>, i32)> = sqlx::query_as(
+            "SELECT id, continuation_of, segment_index FROM stream WHERE agent_id = $1 ORDER BY id",
+        )
+        .bind(&context.agent_id)
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (first as i64, None, 1),
+                (second as i64, None, 1),
+                (third as i64, None, 1)
+            ]
+        );
+        // A cache miss restricts the database lookup to the same owner and transport.
+        assert_eq!(
+            db.get_stream_id(
+                "192.0.2.2",
+                80,
+                "192.0.2.1",
+                41000,
+                &Protocol::TCP,
+                &context.agent_id
+            )
+            .await,
+            Some(third)
+        );
+        assert_eq!(
+            db.get_stream_id(
+                "192.0.2.2",
+                80,
+                "192.0.2.1",
+                41000,
+                &Protocol::UDP,
+                &context.agent_id
+            )
+            .await,
+            None
+        );
+        // An insert failure on a new SYN must not send the next payload to
+        // the old row while its deferred close is still pending.
+        let offline_db = DB::new(sqlx::PgPool::connect_lazy(&url).unwrap());
+        offline_db.pool().close().await;
+        let offline = PacketProcessor::new(
+            cache.clone(),
+            processor.config.clone(),
+            offline_db,
+            processor.batch_tx.clone(),
+            processor.retention.clone(),
+        );
+        syn.tcp_sequence += 1;
+        offline
+            .process_packet(syn.clone(), &context)
+            .await
+            .unwrap_err();
+        let mut data = syn.clone();
+        data.tcp_flags = TcpFlags::ACK;
+        data.payload = b"data".to_vec();
+        let recovered = processor
+            .find_stream_id(&key, &data, &Direction::Inbound, service_id)
+            .await
+            .unwrap();
+        assert_ne!(recovered, third);
+        assert!(cache
+            .streams
+            .get(&key)
+            .unwrap()
+            .matches_syn(Direction::Inbound, syn.tcp_sequence));
+        sqlx::query("DELETE FROM stream WHERE agent_id = $1")
+            .bind(&context.agent_id)
+            .execute(db.pool())
+            .await
+            .unwrap();
     }
 }

@@ -12,7 +12,7 @@ use pnet::packet::{
 use std::net::IpAddr;
 use strum_macros::IntoStaticStr;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoStaticStr)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, IntoStaticStr)]
 pub enum Protocol {
     TCP,
     UDP,
@@ -43,6 +43,7 @@ pub struct PacketInfo {
     pub ip_version: IpVersion,
     pub stream_id: Option<usize>,
     pub tcp_flags: TcpFlagsBits,
+    pub tcp_sequence: u32,
     /// IPv4 TTL or IPv6 hop limit: needed per packet for filters and
     /// storage, so it is read once here during the IP parse.
     pub ttl: u8,
@@ -210,6 +211,7 @@ fn process_tcp_packet(
                 ip_version: ip_version,
                 stream_id: None,
                 tcp_flags: flags,
+                tcp_sequence: tcp_packet.get_sequence(),
                 ttl,
             });
         }
@@ -247,6 +249,7 @@ fn process_udp_packet(
                 ip_version: ip_version,
                 stream_id: None,
                 tcp_flags: 0,
+                tcp_sequence: 0,
                 ttl,
             });
         }

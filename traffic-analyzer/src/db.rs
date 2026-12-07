@@ -179,9 +179,13 @@ impl DB {
         src_port: u16,
         dst_ip: &str,
         dst_port: u16,
+        protocol: &Protocol,
+        agent_id: &str,
     ) -> Option<usize> {
         let src_ip_addr: IpAddr = src_ip.parse().unwrap();
         let dst_ip_addr: IpAddr = dst_ip.parse().unwrap();
+
+        let protocol: &'static str = protocol.into();
 
         // Try to find stream where source and destination match exactly.
         // ORDER BY id DESC: with the SYN lifecycle a tuple can briefly have
@@ -190,7 +194,7 @@ impl DB {
         let row = sqlx::query(
             "SELECT id FROM stream
              WHERE (src_ip = $1 AND src_port = $2 AND dst_ip = $3 AND dst_port = $4)
-             AND active = true
+             AND protocol = $5 AND agent_id = $6 AND active = true
              ORDER BY id DESC
              LIMIT 1",
         )
@@ -198,6 +202,8 @@ impl DB {
         .bind(src_port as i32)
         .bind(dst_ip_addr)
         .bind(dst_port as i32)
+        .bind(protocol)
+        .bind(agent_id)
         .fetch_optional(&self.pgpool)
         .await;
 
