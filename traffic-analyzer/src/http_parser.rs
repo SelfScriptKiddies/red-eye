@@ -72,11 +72,17 @@ pub fn try_parse_http(payload: &[u8]) -> Option<HttpParsed> {
 }
 
 /// The HTTP/2→HTTP/1.1 rewrite adds 2 bytes, making httparse's body_offset
-/// incorrect for the original payload. Recalculate from the original bytes.
+/// incorrect for the original payload. Completed and partial headers both
+/// report an offset into the captured bytes.
 fn fix_body_offset_for_h2(parsed: &mut HttpParsed, original: &[u8]) {
-    if let Some(pos) = original.windows(4).position(|w| w == b"\r\n\r\n") {
-        parsed.body_offset = pos + 4;
+    let mut offset = 0;
+    for line in original.split_inclusive(|&byte| byte == b'\n') {
+        offset += line.len();
+        if line == b"\r\n" || line == b"\n" {
+            break;
+        }
     }
+    parsed.body_offset = offset;
 }
 
 fn parse_request(payload: &[u8]) -> Option<HttpParsed> {
@@ -212,5 +218,20 @@ fn parse_response(payload: &[u8]) -> Option<HttpParsed> {
             }
         }
         Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewritten_headers_use_offsets_in_the_original_capture() {
+        let partial = b"HTTP/2 200 OK\r\nHost: local\r\n";
+        assert_eq!(try_parse_http(partial).unwrap().body_offset, partial.len());
+
+        let complete = b"HTTP/2 200 OK\nHost: local\n\nbody";
+        let parsed = try_parse_http(complete).unwrap();
+        assert_eq!(&complete[parsed.body_offset..], b"body");
     }
 }

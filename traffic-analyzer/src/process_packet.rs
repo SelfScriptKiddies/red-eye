@@ -1,7 +1,7 @@
 use crate::batch_flusher::{
     GrpcMessageData, HttpMessageData, NatsEventData, ProcessedPacket, ShardedBatchSender,
 };
-use crate::cache::streams::{CachedStream, FlowKey, FlowState};
+use crate::cache::streams::{CachedStream, FlowKey, FlowState, PendingSyn, SynLookup};
 use crate::cache::Cache;
 use crate::configuration::updater::dto::TransportProto;
 use crate::configuration::ApplicationConfig;
@@ -202,6 +202,7 @@ impl PacketProcessor {
                     key,
                     CachedStream {
                         id: new_id,
+                        accepts_peer_syn: false,
                         ..stream
                     },
                 );
@@ -242,45 +243,59 @@ impl PacketProcessor {
         let stream = if let Some(FlowState::Open(stream)) = state {
             stream
         } else {
-            let (src_ip, src_port, dst_ip, dst_port) = Self::normalized_tuple(packet, direction);
-            // A captured SYN must open a new row, including when a previous
-            // insert failed and the retired row is still active in PostgreSQL.
-            let (stored_id, opening_syn) = if let Some(FlowState::Opening(dir, seq)) = state {
-                (None, Some((dir, seq)))
-            } else {
-                let id = self
+            let tuple = Self::normalized_tuple(packet, direction);
+            let (src_ip, src_port, dst_ip, dst_port) = &tuple;
+            let stream = if let Some(FlowState::Opening(syn)) = state {
+                let mut stream = self
                     .db
-                    .get_stream_id(
-                        &src_ip,
-                        src_port,
-                        &dst_ip,
-                        dst_port,
+                    .tcp_generation(
+                        &tuple,
+                        &key.agent_id,
+                        Some((syn, service_id, packet.timestamp_seconds as i64)),
+                    )
+                    .await
+                    .map_err(Error::other)?
+                    .ok_or_else(|| Error::other("no stream returned for SYN"))?;
+                if syn.closed {
+                    // The peer half-closed before this pending insert recovered.
+                    self.cache.mark_stream_closed(stream.id);
+                    stream = CachedStream::without_syn(stream.id);
+                }
+                stream
+            } else {
+                match self
+                    .db
+                    .get_active_stream(
+                        src_ip,
+                        *src_port,
+                        dst_ip,
+                        *dst_port,
                         &packet.protocol,
                         &key.agent_id,
                     )
-                    .await;
-                (id, None)
-            };
-            let id = match stored_id {
-                Some(id) => id,
-                None => self
-                    .db
-                    .create_stream(
-                        &src_ip,
-                        src_port,
-                        &dst_ip,
-                        dst_port,
-                        &packet.protocol,
-                        &packet.ip_version,
-                        service_id,
-                        packet.timestamp_seconds as i64,
-                        Some(&key.agent_id),
-                        None,
-                    )
                     .await
-                    .map_err(|e| Error::other(format!("Stream creation failed: {e:?}")))?,
+                    .map_err(Error::other)?
+                {
+                    Some(stream) => stream,
+                    None => CachedStream::without_syn(
+                        self.db
+                            .create_stream(
+                                src_ip,
+                                *src_port,
+                                dst_ip,
+                                *dst_port,
+                                &packet.protocol,
+                                &packet.ip_version,
+                                service_id,
+                                packet.timestamp_seconds as i64,
+                                Some(&key.agent_id),
+                                None,
+                            )
+                            .await
+                            .map_err(Error::other)?,
+                    ),
+                }
             };
-            let stream = CachedStream { id, opening_syn };
             self.cache.streams.insert(key, stream);
             stream
         };
@@ -300,19 +315,42 @@ impl PacketProcessor {
         direction: &Direction,
         service_id: usize,
     ) -> Result<usize, Error> {
-        if let Some(stream) = self.cache.streams.get(key) {
+        let state = self.cache.streams.state(key);
+        let lookup = if let Some(FlowState::Open(stream)) = state {
             if stream.matches_syn(*direction, packet.tcp_sequence) {
                 return Ok(stream.id);
             }
-            self.cache.mark_stream_closed(stream.id);
-            self.cache.clear_stream_packets(stream.id);
-        }
+            if stream.missing_peer_syn(*direction) && !self.cache.has_stream_packets(stream.id) {
+                // Both peers can send a plain SYN before the handshake reply.
+                SynLookup::Crossing
+            } else {
+                self.cache.mark_stream_closed(stream.id);
+                self.cache.clear_stream_packets(stream.id);
+                SynLookup::New
+            }
+        } else if let Some(FlowState::Opening(prior)) = state {
+            // A retry after a warm close must keep its decision to start
+            // fresh, even while the old row awaits its deferred update.
+            if prior.closed {
+                SynLookup::New
+            } else {
+                prior.lookup
+            }
+        } else {
+            SynLookup::Cold
+        };
 
-        // A new connection on the same tuple starts at segment one. Only
-        // rotating a starred stream links segments of the same connection.
-        self.cache
-            .streams
-            .begin(key, *direction, packet.tcp_sequence);
+        // Keep a pending handshake over a failed insert. Only rotation links
+        // segments; a fresh TCP generation starts at segment one.
+        self.cache.streams.begin(
+            key,
+            PendingSyn {
+                direction: *direction,
+                sequence: packet.tcp_sequence,
+                lookup,
+                closed: false,
+            },
+        );
         self.find_stream_id(key, packet, direction, service_id)
             .await
     }
@@ -376,6 +414,12 @@ impl PacketProcessor {
         let is_tcp = matches!(packet.protocol, Protocol::TCP);
         let is_syn = is_tcp && ethernet::tcp_is_new_connection_syn(packet.tcp_flags);
 
+        if is_tcp && ethernet::tcp_is_syn_ack(packet.tcp_flags) {
+            self.cache
+                .streams
+                .observe_syn_ack(key, direction, packet.tcp_acknowledgement);
+        }
+
         let target = if is_syn {
             Some(
                 self.start_new_stream(key, &packet, &direction, service_id)
@@ -392,6 +436,20 @@ impl PacketProcessor {
         if is_tcp && ethernet::tcp_is_connection_close(packet.tcp_flags) {
             if let Some(id) = self.cache.streams.close(key) {
                 self.cache.mark_stream_closed(id);
+            } else {
+                let tuple = Self::normalized_tuple(&packet, &direction);
+                let retired = self
+                    .db
+                    .tcp_generation(&tuple, &key.agent_id, None)
+                    .await
+                    .map_err(Error::other)?;
+                // Preserve the id for peer data after a half-close. A SYN
+                // whose insert failed still owns its pending generation.
+                if let Some(stream) = retired {
+                    if self.cache.streams.state(key).is_none() {
+                        self.cache.streams.insert(key, stream);
+                    }
+                }
             }
         }
 
@@ -756,6 +814,7 @@ mod tests {
             stream_id: None,
             tcp_flags: 0,
             tcp_sequence: 0,
+            tcp_acknowledgement: 0,
             ttl: 64,
         }
     }
@@ -1007,6 +1066,7 @@ mod tests {
             stream_id: None,
             tcp_flags: 0,
             tcp_sequence: 0,
+            tcp_acknowledgement: 0,
             ttl: 64,
         };
 
@@ -1061,7 +1121,9 @@ mod tests {
             &key,
             CachedStream {
                 id: 7,
-                opening_syn: Some((Direction::Inbound, 42)),
+                inbound_syn: Some(42),
+                outbound_syn: None,
+                accepts_peer_syn: true,
             },
         );
         let stream = cache.get(&key).unwrap();
@@ -1074,15 +1136,10 @@ mod tests {
         assert!(!closed.matches_syn(Direction::Inbound, 42));
     }
 
-    #[tokio::test]
-    #[ignore = "requires scratch PG (DATABASE_TEST_URL, Red Eye schema applied)"]
-    async fn repeated_syn_and_reused_tuple_live() {
+    fn tcp_test_processor(db: &DB) -> PacketProcessor {
         use crate::batch_flusher::{spawn_flushers, FlusherOptions};
         use config_manager::{ClapSource, ConfigInit, ConfigOption, Source};
-        use pnet::packet::tcp::TcpFlags;
 
-        let url = std::env::var("DATABASE_TEST_URL").expect("scratch database URL");
-        let db = DB::new(sqlx::PgPool::connect(&url).await.unwrap());
         let cache = Arc::new(Cache::new(60));
         let (service_id, http) = service(1, 80, TransportProto::Tcp);
         cache.services.write().unwrap().insert(service_id, http);
@@ -1103,13 +1160,218 @@ mod tests {
             [ConfigOption::ExplicitSource(Source::Clap(ClapSource::None))].into(),
         )
         .unwrap();
-        let processor = PacketProcessor::new(
-            cache.clone(),
+        PacketProcessor::new(
+            cache,
             Arc::new(config),
             db.clone(),
             Arc::new(batch),
             retention,
+        )
+    }
+
+    #[tokio::test]
+    #[ignore = "requires scratch PG (DATABASE_TEST_URL, Red Eye schema applied)"]
+    async fn crossing_syns_and_cold_retransmission_live() {
+        use pnet::packet::tcp::TcpFlags;
+
+        let url = std::env::var("DATABASE_TEST_URL").expect("scratch database URL");
+        let db = DB::new(sqlx::PgPool::connect(&url).await.unwrap());
+        let context = PacketContext {
+            agent_id: format!("crossing-tcp-{}", uuid::Uuid::new_v4()),
+            machine_ip: "192.0.2.2".parse().unwrap(),
+        };
+        let mut inbound = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        inbound.tcp_flags = TcpFlags::SYN;
+        inbound.tcp_sequence = 4_000_000_001;
+        inbound.payload.clear();
+        let mut outbound = packet("192.0.2.2", 80, "192.0.2.1", 41000, Protocol::TCP);
+        outbound.tcp_flags = TcpFlags::SYN;
+        outbound.tcp_sequence = 22;
+        outbound.payload.clear();
+        let key = FlowKey::new(&inbound, Arc::from(context.agent_id.as_str()));
+        let first = tcp_test_processor(&db);
+        first
+            .process_packet(inbound.clone(), &context)
+            .await
+            .unwrap();
+        let id = first.cache.streams.get(&key).unwrap().id;
+        first
+            .process_packet(outbound.clone(), &context)
+            .await
+            .unwrap();
+        assert_eq!(first.cache.streams.get(&key).unwrap().id, id);
+        // A fresh cache must recover each peer's original sequence and row id.
+        for syn in [&inbound, &outbound] {
+            let cold = tcp_test_processor(&db);
+            cold.process_packet(syn.clone(), &context).await.unwrap();
+            let stream = cold.cache.streams.get(&key).unwrap();
+            assert_eq!(stream.id, id);
+            assert!(stream.matches_syn(Direction::Inbound, inbound.tcp_sequence));
+            assert!(stream.matches_syn(Direction::Outbound, outbound.tcp_sequence));
+        }
+
+        // A starred continuation carries both initial sequences for recovery.
+        sqlx::query("UPDATE stream SET favorite = true WHERE id = $1")
+            .bind(id as i64)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let rotated = db
+            .rotate_star_segment(
+                id,
+                "192.0.2.2",
+                80,
+                "192.0.2.1",
+                41000,
+                &Protocol::TCP,
+                1,
+                200,
+                Some(&context.agent_id),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let cold = tcp_test_processor(&db);
+        cold.process_packet(inbound.clone(), &context)
+            .await
+            .unwrap();
+        assert_eq!(cold.cache.streams.get(&key).unwrap().id, rotated);
+
+        // A new sequence on the same side starts an independent generation.
+        inbound.tcp_sequence += 1;
+        let acknowledgement = inbound.tcp_sequence.wrapping_add(1);
+        cold.process_packet(inbound, &context).await.unwrap();
+        let newest = cold.cache.streams.get(&key).unwrap().id;
+        assert_ne!(newest, rotated);
+
+        // A valid reply confirms an opening even with no application data.
+        // A subsequent reverse-direction SYN cannot cross that handshake.
+        let mut reply = outbound.clone();
+        reply.tcp_flags = TcpFlags::SYN | TcpFlags::ACK;
+        reply.tcp_acknowledgement = acknowledgement;
+        cold.process_packet(reply, &context).await.unwrap();
+        outbound.tcp_sequence += 1;
+        cold.process_packet(outbound, &context).await.unwrap();
+        let reverse = cold.cache.streams.get(&key).unwrap().id;
+        assert_ne!(reverse, newest);
+        let segments: Vec<(i64, Option<i64>, i32)> = sqlx::query_as(
+            "DELETE FROM stream WHERE agent_id = $1 RETURNING id, continuation_of, segment_index",
+        )
+        .bind(&context.agent_id)
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(segments.len(), 4);
+        assert!(segments.contains(&(rotated as i64, Some(id as i64), 2)));
+        assert!(segments.contains(&(newest as i64, None, 1)));
+        assert!(segments.contains(&(reverse as i64, None, 1)));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires scratch PG (DATABASE_TEST_URL, Red Eye schema applied)"]
+    async fn cold_tcp_generation_and_close_live() {
+        use pnet::packet::tcp::TcpFlags;
+
+        let url = std::env::var("DATABASE_TEST_URL").expect("scratch database URL");
+        let db = DB::new(sqlx::PgPool::connect(&url).await.unwrap());
+        let processor = tcp_test_processor(&db);
+        let context = PacketContext {
+            agent_id: format!("cold-tcp-{}", uuid::Uuid::new_v4()),
+            machine_ip: "192.0.2.2".parse().unwrap(),
+        };
+        let other_agent = format!("{}-other", context.agent_id);
+        let owners = [&context.agent_id[..], &other_agent[..]];
+        let seed = async |agent: &str, protocol: Protocol| {
+            db.create_stream(
+                "192.0.2.2",
+                80,
+                "192.0.2.1",
+                41000,
+                &protocol,
+                &ethernet::IpVersion::IPv4,
+                1,
+                100,
+                Some(agent),
+                None,
+            )
+            .await
+            .unwrap() as i64
+        };
+        let stale = seed(owners[0], Protocol::TCP).await;
+        seed(owners[0], Protocol::TCP).await;
+        let other_tcp = seed(owners[1], Protocol::TCP).await;
+        let udp = seed(owners[0], Protocol::UDP).await;
+        let active_ids = async || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT id FROM stream WHERE agent_id = ANY($1) AND active ORDER BY id",
+            )
+            .bind(&owners[..])
+            .fetch_all(db.pool())
+            .await
+            .unwrap()
+        };
+
+        let mut syn = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        syn.tcp_flags = TcpFlags::SYN;
+        syn.payload.clear();
+        let key = FlowKey::new(&syn, Arc::from(owners[0]));
+        processor
+            .process_packet(syn.clone(), &context)
+            .await
+            .unwrap();
+        let new_id = processor.cache.streams.get(&key).unwrap().id;
+        assert_eq!(active_ids().await, [other_tcp, udp, new_id as i64]);
+
+        let cold = tcp_test_processor(&db);
+        let mut fin = syn;
+        fin.tcp_flags = TcpFlags::FIN | TcpFlags::ACK;
+        cold.process_packet(fin.clone(), &context).await.unwrap();
+        assert_eq!(cold.cache.streams.get(&key).unwrap().id, new_id);
+        assert_eq!(active_ids().await, [other_tcp, udp]);
+
+        // Historical rows can still carry an active flag after a newer
+        // generation closed. Neither a cold lookup nor a cold FIN revives one.
+        sqlx::query("UPDATE stream SET active = true WHERE id = $1")
+            .bind(stale)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_stream_id(
+                "192.0.2.2",
+                80,
+                "192.0.2.1",
+                41000,
+                &Protocol::TCP,
+                owners[0]
+            )
+            .await,
+            None
         );
+        let cold = tcp_test_processor(&db);
+        cold.process_packet(fin.clone(), &context).await.unwrap();
+        assert!(cold.cache.streams.get(&key).is_none());
+        assert_eq!(active_ids().await, [other_tcp, udp]);
+        fin.src_port += 1;
+        cold.process_packet(fin, &context).await.unwrap();
+        let removed = sqlx::query("DELETE FROM stream WHERE agent_id = ANY($1)")
+            .bind(&owners[..])
+            .execute(db.pool())
+            .await
+            .unwrap()
+            .rows_affected();
+        assert_eq!(removed, 5, "a control-only close must not create a stream");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires scratch PG (DATABASE_TEST_URL, Red Eye schema applied)"]
+    async fn repeated_syn_and_reused_tuple_live() {
+        use pnet::packet::tcp::TcpFlags;
+
+        let url = std::env::var("DATABASE_TEST_URL").expect("scratch database URL");
+        let db = DB::new(sqlx::PgPool::connect(&url).await.unwrap());
+        let processor = tcp_test_processor(&db);
+        let cache = processor.cache.clone();
         let context = PacketContext {
             agent_id: format!("tcp-test-{}", uuid::Uuid::new_v4()),
             machine_ip: "192.0.2.2".parse().unwrap(),
@@ -1217,7 +1479,7 @@ mod tests {
         data.tcp_flags = TcpFlags::ACK;
         data.payload = b"data".to_vec();
         let recovered = processor
-            .find_stream_id(&key, &data, &Direction::Inbound, service_id)
+            .find_stream_id(&key, &data, &Direction::Inbound, 1)
             .await
             .unwrap();
         assert_ne!(recovered, third);
@@ -1226,6 +1488,23 @@ mod tests {
             .get(&key)
             .unwrap()
             .matches_syn(Direction::Inbound, syn.tcp_sequence));
+        // A half-close can arrive while a SYN is pending. Recover its peer
+        // data, then treat the next handshake as a separate connection.
+        syn.tcp_sequence += 1;
+        offline
+            .process_packet(syn.clone(), &context)
+            .await
+            .unwrap_err();
+        let mut close = syn.clone();
+        close.tcp_flags = TcpFlags::FIN | TcpFlags::ACK;
+        processor.process_packet(close, &context).await.unwrap();
+        let closed = processor
+            .find_stream_id(&key, &data, &Direction::Inbound, 1)
+            .await
+            .unwrap();
+        assert!(cache.streams.get(&key).unwrap().inbound_syn.is_none());
+        processor.process_packet(syn, &context).await.unwrap();
+        assert_ne!(cache.streams.get(&key).unwrap().id, closed);
         sqlx::query("DELETE FROM stream WHERE agent_id = $1")
             .bind(&context.agent_id)
             .execute(db.pool())

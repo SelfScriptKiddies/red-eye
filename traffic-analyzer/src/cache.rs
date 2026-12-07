@@ -136,6 +136,10 @@ impl Cache {
         counter.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    pub fn has_stream_packets(&self, stream_id: usize) -> bool {
+        self.stream_packet_counts.contains_key(&stream_id)
+    }
+
     /// Drop a stream's counter with the stream's cache entry (a retired
     /// tuple never accumulates packets again).
     pub fn clear_stream_packets(&self, stream_id: usize) {

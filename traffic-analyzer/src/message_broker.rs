@@ -1,11 +1,13 @@
 use anyhow::{Context, Result};
 use async_nats::{Client, ConnectOptions};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use log::{error, info, trace};
 use prost::Message as _;
 use std::collections::hash_map::RandomState;
+use std::future::Future;
 use std::hash::BuildHasher;
 use std::net::IpAddr;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
@@ -67,6 +69,24 @@ pub async fn create_consumer(config: &ApplicationConfig) -> Result<Client> {
     Ok(client)
 }
 
+async fn run_packet_worker<T, F: Future<Output = std::io::Result<()>>>(
+    mut receiver: mpsc::Receiver<T>,
+    mut process: impl FnMut(T) -> F,
+) {
+    while let Some(packet) = receiver.recv().await {
+        // A fault belongs to this packet. Preserve the queued work and keep
+        // the subscriber running when a decoder or filter unwinds.
+        match AssertUnwindSafe(async { process(packet).await })
+            .catch_unwind()
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => error!("Error processing packet: {}", e),
+            Err(_) => error!("Packet processing panicked; continuing with the next packet"),
+        }
+    }
+}
+
 pub async fn consume_raw_packets(
     client: Client,
     cache: Arc<Cache>,
@@ -96,19 +116,19 @@ pub async fn consume_raw_packets(
     let mut lanes = Vec::with_capacity(concurrency);
     let mut workers = Vec::with_capacity(concurrency);
     for _ in 0..concurrency {
-        let (sender, mut receiver) =
+        let (sender, receiver) =
             mpsc::channel::<(PacketInfo, FlowKey, IpAddr, OwnedSemaphorePermit)>(concurrency);
         lanes.push(sender);
         let processor = packet_processor.clone();
         workers.push(task::spawn(async move {
-            while let Some((packet, key, machine_ip, _permit)) = receiver.recv().await {
-                if let Err(e) = processor
+            let processor = &*processor;
+            run_packet_worker(receiver, |item| async move {
+                let (packet, key, machine_ip, _permit) = item;
+                processor
                     .process_flow_packet(packet, &key, machine_ip)
                     .await
-                {
-                    error!("Error processing packet: {}", e);
-                }
-            }
+            })
+            .await;
         }));
     }
 
@@ -163,8 +183,13 @@ pub async fn consume_raw_packets(
                 raw.2.len(),
                 raw.2
             );
-            let Some(packet) = parse_packet((raw.0 as u64, raw.1 as u64), raw.2) else {
-                continue;
+            let packet = match catch_unwind(|| parse_packet((raw.0 as u64, raw.1 as u64), raw.2)) {
+                Ok(Some(packet)) => packet,
+                Ok(None) => continue,
+                Err(_) => {
+                    error!("Packet parsing panicked; continuing with the next packet");
+                    continue;
+                }
             };
             let key = FlowKey::new(&packet, agent_id.clone());
             let lane = hash_builder.hash_one(&key) as usize % lanes.len();
@@ -186,6 +211,45 @@ pub async fn consume_raw_packets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn worker_preserves_fifo_across_a_failed_item() {
+        let (tx, rx) = mpsc::channel(4);
+        for value in 0..4 {
+            tx.send(value).await.unwrap();
+        }
+        drop(tx);
+        let finished = std::sync::Mutex::new(Vec::new());
+        let ready = tokio::sync::Notify::new();
+        let release = tokio::sync::Notify::new();
+        let (seen, waiting, gate) = (&finished, &ready, &release);
+        let lane = run_packet_worker(rx, |value| async move {
+            if value == 0 {
+                waiting.notify_one();
+                gate.notified().await;
+            }
+            match value {
+                1 => panic!("simulated processing failure"),
+                2 => return Err(std::io::Error::other("simulated error")),
+                _ => seen.lock().unwrap().push(value),
+            }
+            Ok(())
+        });
+        let (other_tx, other_rx) = mpsc::channel(1);
+        other_tx.send(()).await.unwrap();
+        drop(other_tx);
+        let other_lane = run_packet_worker(other_rx, |()| async {
+            ready.notified().await;
+            release.notify_one();
+            Ok(())
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(lane, other_lane);
+        })
+        .await
+        .unwrap();
+        assert_eq!(finished.into_inner().unwrap(), [0, 3]);
+    }
 
     fn batch_bytes(version: u32, packets: Vec<WireRawPacket>) -> Vec<u8> {
         PacketBatch {

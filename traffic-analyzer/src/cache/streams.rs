@@ -32,19 +32,59 @@ impl FlowKey {
 #[derive(Clone, Copy)]
 pub struct CachedStream {
     pub id: usize,
-    pub opening_syn: Option<(Direction, u32)>,
+    pub inbound_syn: Option<u32>,
+    pub outbound_syn: Option<u32>,
+    /// Only a locally observed, unconfirmed opening can acquire a peer SYN.
+    pub accepts_peer_syn: bool,
 }
 
 impl CachedStream {
-    pub fn matches_syn(&self, direction: Direction, sequence: u32) -> bool {
-        self.opening_syn == Some((direction, sequence))
+    pub fn without_syn(id: usize) -> Self {
+        Self {
+            id,
+            inbound_syn: None,
+            outbound_syn: None,
+            accepts_peer_syn: false,
+        }
     }
+
+    fn sequence(&self, direction: Direction) -> Option<u32> {
+        match direction {
+            Direction::Inbound => self.inbound_syn,
+            Direction::Outbound => self.outbound_syn,
+        }
+    }
+
+    pub fn matches_syn(&self, direction: Direction, sequence: u32) -> bool {
+        self.sequence(direction) == Some(sequence)
+    }
+
+    pub fn missing_peer_syn(&self, direction: Direction) -> bool {
+        self.accepts_peer_syn
+            && self.sequence(direction).is_none()
+            && (self.inbound_syn.is_some() || self.outbound_syn.is_some())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SynLookup {
+    New,
+    Cold,
+    Crossing,
+}
+
+#[derive(Clone, Copy)]
+pub struct PendingSyn {
+    pub direction: Direction,
+    pub sequence: u32,
+    pub lookup: SynLookup,
+    pub closed: bool,
 }
 
 #[derive(Clone, Copy)]
 pub enum FlowState {
     Open(CachedStream),
-    Opening(Direction, u32),
+    Opening(PendingSyn),
 }
 
 pub struct StreamsCache {
@@ -72,7 +112,7 @@ impl StreamsCache {
     pub fn get(&self, key: &FlowKey) -> Option<CachedStream> {
         match self.state(key)? {
             FlowState::Open(stream) => Some(stream),
-            FlowState::Opening(_, _) => None,
+            FlowState::Opening(_) => None,
         }
     }
 
@@ -81,11 +121,26 @@ impl StreamsCache {
             .insert(key.clone(), (FlowState::Open(stream), Instant::now()));
     }
 
-    pub fn begin(&self, key: &FlowKey, direction: Direction, sequence: u32) {
-        self.entries.insert(
-            key.clone(),
-            (FlowState::Opening(direction, sequence), Instant::now()),
-        );
+    pub fn begin(&self, key: &FlowKey, syn: PendingSyn) {
+        self.entries
+            .insert(key.clone(), (FlowState::Opening(syn), Instant::now()));
+    }
+
+    pub fn observe_syn_ack(&self, key: &FlowKey, direction: Direction, acknowledgement: u32) {
+        let Some(mut entry) = self.entries.get_mut(key) else {
+            return;
+        };
+        let (FlowState::Open(stream), last_seen) = entry.value_mut() else {
+            return;
+        };
+        let opener = match direction {
+            Direction::Inbound => stream.outbound_syn,
+            Direction::Outbound => stream.inbound_syn,
+        };
+        if opener.map(|seq| seq.wrapping_add(1)) == Some(acknowledgement) {
+            stream.accepts_peer_syn = false;
+            *last_seen = Instant::now();
+        }
     }
 
     /// Direct submissions can arrive concurrently without the broker's FIFO worker.
@@ -99,11 +154,16 @@ impl StreamsCache {
         let mut entry = self.entries.get_mut(key)?;
         let (stream, last_seen) = entry.value_mut();
         *last_seen = Instant::now();
-        let FlowState::Open(stream) = stream else {
-            return None;
-        };
-        stream.opening_syn = None;
-        Some(stream.id)
+        match stream {
+            FlowState::Open(stream) => {
+                *stream = CachedStream::without_syn(stream.id);
+                Some(stream.id)
+            }
+            FlowState::Opening(syn) => {
+                syn.closed = true;
+                None
+            }
+        }
     }
 
     pub fn evict_expired(&self) -> usize {
