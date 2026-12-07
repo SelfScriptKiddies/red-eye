@@ -1,5 +1,6 @@
 use log::{debug, error, info, warn};
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -365,7 +366,9 @@ async fn flush_batch(
         })
         .collect();
     if !http_rows.is_empty() {
-        let inserted = match db.insert_http_messages_batch(&http_rows, true).await {
+        let inserted = match retry_deadlock(|| db.insert_http_messages_batch(&http_rows, true))
+            .await
+        {
             Ok(out) => Some(out),
             Err(e) => {
                 let lost = metrics::UA_AGGREGATE_LOSS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -455,7 +458,7 @@ async fn flush_batch(
         .iter()
         .map(|(s, (ts, c, b, max_id))| (*s, *ts, *c, *b, *max_id))
         .collect();
-    if let Err(e) = db.update_streams_stats_batch(&stats_rows).await {
+    if let Err(e) = retry_deadlock(|| db.update_streams_stats_batch(&stats_rows)).await {
         error!("Failed to update stream stats: {:?}", e);
     } else {
         // Only on commit: a failed stats update leaves the tracker ahead of
@@ -499,6 +502,18 @@ async fn flush_batch(
         stats_rows.len()
     );
     buffer.clear();
+}
+
+/// PostgreSQL rolls back the whole transaction on 40P01. Retrying once is
+/// safe even for additive counters; an ambiguous commit error must propagate.
+async fn retry_deadlock<T, F>(mut write: impl FnMut() -> F) -> Result<T, sqlx::Error>
+where
+    F: Future<Output = Result<T, sqlx::Error>>,
+{
+    match write().await {
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("40P01") => write().await,
+        result => result,
+    }
 }
 
 /// Build tag insert tuples (packet_id, filter_id, start, end, packet_timestamp)
@@ -657,6 +672,90 @@ mod tests {
             grpc_message: None,
             nats_event: None,
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires scratch PG (DATABASE_TEST_URL, Red Eye schema applied)"]
+    async fn deadlocked_flush_retries_aggregates_and_counters_live() {
+        let url = std::env::var("DATABASE_TEST_URL").expect("scratch database URL");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        // All tables, triggers and sequences for this test live on one session.
+        // Sequence increments survive a rollback and count genuine SQL attempts.
+        sqlx::raw_sql(r#"
+            CREATE TEMP SEQUENCE packets_id_seq;
+            CREATE TEMP TABLE packets (LIKE public.packets INCLUDING INDEXES);
+            CREATE TEMP TABLE stream (LIKE public.stream INCLUDING ALL);
+            CREATE TEMP TABLE http_message (LIKE public.http_message INCLUDING INDEXES);
+            CREATE TEMP TABLE http_user_agent_bucket (LIKE public.http_user_agent_bucket INCLUDING ALL);
+            CREATE TEMP TABLE app_settings (LIKE public.app_settings INCLUDING ALL);
+            INSERT INTO stream (id, src_ip, src_port, dst_ip, dst_port, protocol, active, service_id, agent_id)
+            VALUES (1, '192.0.2.1', 1234, '192.0.2.2', 80, 'TCP', true, 1, 'flush-test');
+            CREATE TEMP SEQUENCE ua_attempts;
+            CREATE TEMP SEQUENCE stats_attempts;
+            CREATE FUNCTION pg_temp.abort_write() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF nextval(TG_ARGV[0]::regclass) = 1 OR current_setting('fixture.fail_each', true) = TG_ARGV[0] THEN
+                    RAISE EXCEPTION 'fixture deadlock' USING ERRCODE = '40P01';
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER retry_ua AFTER INSERT OR UPDATE ON http_user_agent_bucket
+                FOR EACH ROW EXECUTE FUNCTION pg_temp.abort_write('ua_attempts');
+            CREATE TRIGGER retry_stats AFTER UPDATE OF packet_count ON stream
+                FOR EACH ROW EXECUTE FUNCTION pg_temp.abort_write('stats_attempts');
+        "#).execute(&pool).await.unwrap();
+        let db = DB::new(pool);
+        let ws = crate::ws_aggregator::shared_aggregator();
+        let retention = Arc::new(crate::retention::RetentionTracker::new());
+        let flush_request = async || {
+            let mut pkt = packet(100, vec![]);
+            pkt.payload = b"fixture".to_vec();
+            pkt.http_message = Some(HttpMessageData {
+                stream_id: 1,
+                is_request: true,
+                method: Some("GET".into()),
+                path: Some("/".into()),
+                status_code: None,
+                http_version: None,
+                content_type: None,
+                content_length: None,
+                body_offset: 0,
+                body_length: 0,
+                header_hash: None,
+                header_json: None,
+                timestamp: 100,
+                l7_protocol: "http1".into(),
+                grpc: None,
+                user_agent: crate::user_agent::UserAgentStat::Exact("fixture".into()),
+            });
+            flush_batch(&db, &mut vec![pkt], &ws, &retention).await;
+        };
+        let loss_before = metrics::UA_AGGREGATE_LOSS.load(Ordering::Relaxed);
+        flush_request().await;
+        assert_eq!(
+            metrics::UA_AGGREGATE_LOSS.load(Ordering::Relaxed),
+            loss_before
+        );
+        sqlx::query("SET fixture.fail_each = 'ua_attempts'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        flush_request().await;
+        assert_eq!(
+            metrics::UA_AGGREGATE_LOSS.load(Ordering::Relaxed),
+            loss_before + 1
+        );
+        let totals: (i64, i64, i64, i32, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM packets), (SELECT count(*) FROM http_message),
+                    (SELECT message_count FROM http_user_agent_bucket), packet_count, retention_bytes,
+                    (SELECT last_value FROM ua_attempts), (SELECT last_value FROM stats_attempts)
+             FROM stream WHERE id = 1",
+        ).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(totals, (2, 2, 1, 2, 14, 4, 3));
     }
 
     #[test]

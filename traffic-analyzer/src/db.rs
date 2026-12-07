@@ -1545,7 +1545,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires scratch PG (DATABASE_TEST_URL, Red Eye schema applied)"]
     async fn concurrent_stream_batch_updates_preserve_counts_live() {
-        let Some(db) = test_db().await else { return };
+        let db = test_db().await.expect("scratch database URL");
         let ids: Vec<i64> = sqlx::query_scalar(
             "INSERT INTO stream (src_ip, src_port, dst_ip, dst_port, protocol, active, service_id)
              SELECT '192.0.2.1', port, '192.0.2.2', 80, 'TCP', true, 1
