@@ -4,7 +4,7 @@ use crate::ethernet::{IpVersion, PacketInfo, Protocol};
 use crate::process_packet::Direction;
 use log::{error, info, warn};
 use sqlx::{postgres::PgPoolOptions, Error, PgPool, Postgres, Row};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 
 /// Build the COPY FROM STDIN body for a packet batch in PostgreSQL's
@@ -682,7 +682,8 @@ impl DB {
         // GC -- the old per-packet in-memory cache happily reused ids of
         // deleted rows, leaving http_messages whose headers rendered
         // empty in the UI.
-        let mut distinct: HashMap<i64, &str> = HashMap::new();
+        // Parallel flushers must upsert shared hashes in the same lock order.
+        let mut distinct: BTreeMap<i64, &str> = BTreeMap::new();
         for (_, http) in rows {
             if let (Some(hash), Some(json)) = (http.header_hash, http.header_json.as_deref()) {
                 distinct.entry(hash).or_insert(json);
@@ -691,7 +692,6 @@ impl DB {
 
         let mut id_by_hash: HashMap<i64, i64> = HashMap::new();
         if !distinct.is_empty() {
-            let distinct: Vec<(i64, &str)> = distinct.into_iter().collect();
             let mut q1 = String::from("INSERT INTO header_set (hash, headers) VALUES ");
             for (i, _) in distinct.iter().enumerate() {
                 if i > 0 {
@@ -927,6 +927,8 @@ impl DB {
                  message_count, first_seen, last_seen, is_overflow)
             SELECT * FROM unnest($1::bigint[], $2::varchar[], $3::bigint[], $4::text[],
                                  $5::bigint[], $6::bigint[], $7::bigint[], $8::boolean[])
+                AS b(service_id, agent_id, bucket_start, user_agent, message_count, first_seen, last_seen, is_overflow)
+            ORDER BY b.service_id, b.agent_id COLLATE "C", b.bucket_start, b.is_overflow, b.user_agent COLLATE "C"
             ON CONFLICT (service_id, agent_id, bucket_start, is_overflow, user_agent)
             DO UPDATE SET
                 message_count = http_user_agent_bucket.message_count + EXCLUDED.message_count,
@@ -978,7 +980,8 @@ impl DB {
 
         // Compute per-row body hash and dedupe distinct body sets.
         let mut hashes: Vec<i64> = Vec::with_capacity(rows.len());
-        let mut distinct: HashMap<i64, &str> = HashMap::new();
+        // Parallel flushers must upsert shared hashes in the same lock order.
+        let mut distinct: BTreeMap<i64, &str> = BTreeMap::new();
         for (_, grpc) in rows {
             let mut hasher = DefaultHasher::new();
             grpc.decoded_json.hash(&mut hasher);
@@ -988,7 +991,6 @@ impl DB {
         }
 
         // Multi-row upsert distinct body sets -> map hash -> id.
-        let distinct: Vec<(i64, &str)> = distinct.into_iter().collect();
         let mut q1 = String::from("INSERT INTO grpc_body_set (hash, decoded_json) VALUES ");
         for (i, _) in distinct.iter().enumerate() {
             if i > 0 {
@@ -1050,7 +1052,11 @@ impl DB {
         if rows.is_empty() {
             return Ok(());
         }
-        let mut query = String::from("UPDATE stream s SET l7_protocol = v.proto FROM (VALUES ");
+        // Statistics, protocol upgrades and deferred closes can touch the same
+        // stream rows. Lock every batch by primary key before its UPDATE.
+        let mut query = String::from(
+            "WITH locked AS MATERIALIZED (SELECT s.id, v.proto FROM stream s JOIN (VALUES ",
+        );
         for (i, _) in rows.iter().enumerate() {
             if i > 0 {
                 query.push_str(", ");
@@ -1058,7 +1064,12 @@ impl DB {
             let base = i * 2;
             query.push_str(&format!("(${}::bigint, ${}::varchar)", base + 1, base + 2));
         }
-        query.push_str(") AS v(stream_id, proto) WHERE s.id = v.stream_id AND (s.l7_protocol = 'unknown' OR (v.proto = 'grpc' AND s.l7_protocol = 'http1'))");
+        query.push_str(
+            ") AS v(id, proto) ON s.id = v.id
+             WHERE s.l7_protocol = 'unknown' OR (v.proto = 'grpc' AND s.l7_protocol = 'http1')
+             ORDER BY s.id FOR NO KEY UPDATE OF s)
+             UPDATE stream s SET l7_protocol = locked.proto FROM locked WHERE s.id = locked.id",
+        );
         let mut q = sqlx::query(&query);
         for (sid, proto) in rows {
             q = q.bind(*sid as i64).bind(proto);
@@ -1082,7 +1093,8 @@ impl DB {
             return Ok(());
         }
         let mut query = String::from(
-            "UPDATE stream s SET last_packet_time = GREATEST(COALESCE(s.last_packet_time, 0), v.ts), packet_count = s.packet_count + v.cnt, retention_bytes = s.retention_bytes + v.bytes, last_packet_id = GREATEST(s.last_packet_id, v.max_id) FROM (VALUES "
+            "WITH locked AS MATERIALIZED (
+                 SELECT s.id, v.ts, v.cnt, v.bytes, v.max_id FROM stream s JOIN (VALUES ",
         );
         for (i, _) in rows.iter().enumerate() {
             if i > 0 {
@@ -1098,7 +1110,16 @@ impl DB {
                 base + 5
             ));
         }
-        query.push_str(") AS v(stream_id, ts, cnt, bytes, max_id) WHERE s.id = v.stream_id");
+        query.push_str(
+            ") AS v(id, ts, cnt, bytes, max_id) ON s.id = v.id
+             ORDER BY s.id FOR NO KEY UPDATE OF s)
+             UPDATE stream s SET
+                 last_packet_time = GREATEST(COALESCE(s.last_packet_time, 0), locked.ts),
+                 packet_count = s.packet_count + locked.cnt,
+                 retention_bytes = s.retention_bytes + locked.bytes,
+                 last_packet_id = GREATEST(s.last_packet_id, locked.max_id)
+             FROM locked WHERE s.id = locked.id",
+        );
         let mut q = sqlx::query(&query);
         for (sid, ts, cnt, bytes, max_id) in rows {
             q = q
@@ -1121,11 +1142,16 @@ impl DB {
         }
 
         let ids: Vec<i64> = stream_ids.iter().map(|&id| id as i64).collect();
-        sqlx::query("UPDATE stream SET active = false WHERE id = ANY($1)")
-            .bind(&ids)
-            .execute(&self.pgpool)
-            .await
-            .map(|r| r.rows_affected())
+        sqlx::query(
+            "WITH locked AS MATERIALIZED (
+                 SELECT id FROM stream WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE
+             )
+             UPDATE stream s SET active = false FROM locked WHERE s.id = locked.id",
+        )
+        .bind(&ids)
+        .execute(&self.pgpool)
+        .await
+        .map(|r| r.rows_affected())
     }
 
     /// Batch upsert per-(stream, tag) rows into stream_tag, accumulating
@@ -1514,6 +1540,69 @@ mod tests {
             .execute(db.pool())
             .await
             .expect("cleanup ok");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires scratch PG (DATABASE_TEST_URL, Red Eye schema applied)"]
+    async fn concurrent_stream_batch_updates_preserve_counts_live() {
+        let Some(db) = test_db().await else { return };
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "INSERT INTO stream (src_ip, src_port, dst_ip, dst_port, protocol, active, service_id)
+             SELECT '192.0.2.1', port, '192.0.2.2', 80, 'TCP', true, 1
+             FROM generate_series(41000, 41031) port RETURNING id",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+
+        let forward: Vec<_> = ids
+            .iter()
+            .map(|&id| (id as usize, 100, 1, 16, id))
+            .collect();
+        let backward: Vec<_> = forward.iter().copied().rev().collect();
+        let close: Vec<_> = backward.iter().map(|row| row.0).collect();
+        let upgrades: Vec<_> = forward
+            .iter()
+            .map(|row| (row.0, "http1".to_string()))
+            .collect();
+        let grpc: Vec<_> = backward
+            .iter()
+            .map(|row| (row.0, "grpc".to_string()))
+            .collect();
+        let add_counts = async |rows: &[_]| {
+            for _ in 0..8 {
+                db.update_streams_stats_batch(rows).await?;
+            }
+            Ok::<_, Error>(())
+        };
+        let update = tokio::try_join!(
+            add_counts(&forward),
+            add_counts(&backward),
+            async {
+                for _ in 0..8 {
+                    db.set_streams_inactive_batch(&close).await?;
+                }
+                Ok(())
+            },
+            db.update_stream_l7_protocol_batch(&upgrades),
+            db.update_stream_l7_protocol_batch(&grpc),
+        );
+        let complete: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM stream WHERE id = ANY($1) AND NOT active
+             AND l7_protocol = 'grpc' AND packet_count = 16 AND retention_bytes = 256
+             AND last_packet_time = 100 AND last_packet_id = id",
+        )
+        .bind(&ids)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM stream WHERE id = ANY($1)")
+            .bind(&ids)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        update.unwrap();
+        assert_eq!(complete, ids.len() as i64);
     }
 
     /// Live COPY round-trip: every byte value (incl. \n \t \ \ .), then
