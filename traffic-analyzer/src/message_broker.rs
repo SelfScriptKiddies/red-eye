@@ -3,13 +3,14 @@ use async_nats::{Client, ConnectOptions};
 use futures::{FutureExt, StreamExt};
 use log::{error, info, trace};
 use prost::Message as _;
-use std::collections::hash_map::RandomState;
+use std::collections::{hash_map::RandomState, HashMap, VecDeque};
 use std::future::Future;
 use std::hash::BuildHasher;
 use std::net::IpAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task;
 
@@ -18,7 +19,7 @@ use crate::cache::streams::FlowKey;
 use crate::cache::Cache;
 use crate::configuration::ApplicationConfig;
 use crate::db::DB;
-use crate::ethernet::{parse_packet, PacketInfo};
+use crate::ethernet::{self, parse_packet, PacketInfo};
 use crate::metrics;
 use crate::process_packet::PacketProcessor;
 use crate::wire::{PacketBatch, WireRawPacket};
@@ -35,6 +36,58 @@ pub type RawPacket = (i64, i64, Vec<u8>);
 pub struct DecodedBatch {
     pub agent_id: String,
     pub packets: Vec<RawPacket>,
+}
+
+pub(crate) const SYN_ROUTE_GRACE: Duration = Duration::from_secs(2);
+
+/// Remembers plain SYNs routed before a lane marks the handshake pending, so
+/// a trailing ACK in the same batch is not dropped at arrival.
+pub(crate) struct RoutedSyns {
+    window: Duration,
+    seen: HashMap<FlowKey, Instant>,
+    order: VecDeque<(Instant, FlowKey)>,
+}
+
+impl RoutedSyns {
+    pub(crate) fn new(window: Duration) -> Self {
+        Self {
+            window,
+            seen: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn mark(&mut self, key: &FlowKey, now: Instant) {
+        self.seen.insert(key.clone(), now);
+        self.order.push_back((now, key.clone()));
+        while let Some((at, queued)) = self.order.front() {
+            if now.duration_since(*at) <= self.window {
+                break;
+            }
+            let at = *at;
+            let queued = queued.clone();
+            self.order.pop_front();
+            if self.seen.get(&queued) == Some(&at) {
+                self.seen.remove(&queued);
+            }
+        }
+    }
+
+    pub(crate) fn is_recent(&self, key: &FlowKey, now: Instant) -> bool {
+        self.seen
+            .get(key)
+            .is_some_and(|at| now.duration_since(*at) <= self.window)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
 }
 
 /// Decode the versioned batch envelope
@@ -132,6 +185,7 @@ pub async fn consume_raw_packets(
         }));
     }
 
+    let mut routed_syns = RoutedSyns::new(SYN_ROUTE_GRACE);
     while let Some(message) = subscriber.next().await {
         let payload = &message.payload;
 
@@ -192,6 +246,16 @@ pub async fn consume_raw_packets(
                 }
             };
             let key = FlowKey::new(&packet, agent_id.clone());
+            // Only a pending handshake needs a payload-less ACK.
+            if ethernet::tcp_is_pure_ack(&packet)
+                && !cache.streams.is_pending(&key)
+                && !routed_syns.is_recent(&key, Instant::now())
+            {
+                continue;
+            }
+            if ethernet::tcp_is_new_connection_syn(packet.tcp_flags) {
+                routed_syns.mark(&key, Instant::now());
+            }
             let lane = hash_builder.hash_one(&key) as usize % lanes.len();
             let permit = semaphore.clone().acquire_owned().await?;
             lanes[lane]
@@ -305,5 +369,62 @@ mod tests {
         let mut lie = batch_bytes(RAW_PACKET_WIRE_VERSION, vec![]);
         lie.extend_from_slice(&[0x12, 0xff, 0xff, 0xff, 0xff, 0x0f]);
         assert!(decode_raw_packet_batch(&lie).is_err());
+    }
+
+    fn flow(port: u16) -> FlowKey {
+        let packet = PacketInfo {
+            payload: Vec::new(),
+            timestamp_seconds: 0,
+            timestamp_microseconds: 0,
+            src_ip: "192.0.2.1".parse().unwrap(),
+            src_port: port,
+            dst_ip: "192.0.2.2".parse().unwrap(),
+            dst_port: 80,
+            protocol: crate::ethernet::Protocol::TCP,
+            ip_version: crate::ethernet::IpVersion::IPv4,
+            stream_id: None,
+            tcp_flags: 0,
+            tcp_sequence: 0,
+            tcp_acknowledgement: 0,
+            ttl: 64,
+        };
+        FlowKey::new(&packet, Arc::from("a"))
+    }
+
+    #[test]
+    fn a_routed_syn_keeps_its_ack_allowed_for_the_grace_window() {
+        let mut routed = RoutedSyns::new(SYN_ROUTE_GRACE);
+        let t0 = Instant::now();
+        let key = flow(41000);
+        routed.mark(&key, t0);
+
+        assert!(routed.is_recent(&key, t0 + Duration::from_secs(1)));
+        assert!(!routed.is_recent(&key, t0 + Duration::from_secs(3)));
+        assert!(!routed.is_recent(&flow(41001), t0));
+    }
+
+    #[test]
+    fn routed_syns_forget_entries_past_the_window() {
+        let mut routed = RoutedSyns::new(SYN_ROUTE_GRACE);
+        let t0 = Instant::now();
+        let a = flow(41000);
+        routed.mark(&a, t0);
+        assert!(!routed.is_empty());
+        routed.mark(&flow(41001), t0 + Duration::from_secs(3));
+
+        assert_eq!(routed.len(), 1);
+    }
+
+    #[test]
+    fn a_remarked_syn_survives_the_pruning_of_its_older_slot() {
+        let mut routed = RoutedSyns::new(SYN_ROUTE_GRACE);
+        let t0 = Instant::now();
+        let a = flow(41000);
+        routed.mark(&a, t0);
+        routed.mark(&a, t0 + Duration::from_secs(1));
+        routed.mark(&flow(41001), t0 + Duration::from_secs(3));
+
+        assert_eq!(routed.len(), 2);
+        assert!(routed.is_recent(&a, t0 + Duration::from_secs(3)));
     }
 }

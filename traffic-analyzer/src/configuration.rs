@@ -197,7 +197,7 @@ pub struct ApplicationConfig {
         ),
         env = "CACHE_EVICTION_INTERVAL_SECS",
         config = "cache.eviction_interval_secs",
-        default = 30
+        default = 10
     )]
     pub cache_eviction_interval_secs: u64,
 

@@ -1,7 +1,7 @@
 use crate::batch_flusher::{
     GrpcMessageData, HttpMessageData, NatsEventData, ProcessedPacket, ShardedBatchSender,
 };
-use crate::cache::streams::{CachedStream, FlowKey, FlowState, PendingSyn, SynLookup};
+use crate::cache::streams::{CachedStream, FlowKey, FlowState, SynOutcome, MIN_GENERATION_AGE};
 use crate::cache::Cache;
 use crate::configuration::updater::dto::TransportProto;
 use crate::configuration::ApplicationConfig;
@@ -16,6 +16,7 @@ use std::io::Error;
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Direction {
@@ -246,20 +247,16 @@ impl PacketProcessor {
             let tuple = Self::normalized_tuple(packet, direction);
             let (src_ip, src_port, dst_ip, dst_port) = &tuple;
             let stream = if let Some(FlowState::Opening(syn)) = state {
-                let mut stream = self
+                let stream = self
                     .db
-                    .tcp_generation(
-                        &tuple,
-                        &key.agent_id,
-                        Some((syn, service_id, packet.timestamp_seconds as i64)),
-                    )
+                    .open_generation(&tuple, &key.agent_id, &syn, service_id)
                     .await
-                    .map_err(Error::other)?
-                    .ok_or_else(|| Error::other("no stream returned for SYN"))?;
-                if syn.closed {
-                    // The peer half-closed before this pending insert recovered.
-                    self.cache.mark_stream_closed(stream.id);
-                    stream = CachedStream::without_syn(stream.id);
+                    .map_err(Error::other)?;
+                if let Some(old) = syn.replaces {
+                    if old != stream.id {
+                        self.cache.mark_stream_closed(old);
+                        self.cache.clear_stream_packets(old);
+                    }
                 }
                 stream
             } else {
@@ -306,53 +303,6 @@ impl PacketProcessor {
                 .await;
         }
         Ok(stream.id)
-    }
-
-    async fn start_new_stream(
-        &self,
-        key: &FlowKey,
-        packet: &PacketInfo,
-        direction: &Direction,
-        service_id: usize,
-    ) -> Result<usize, Error> {
-        let state = self.cache.streams.state(key);
-        let lookup = if let Some(FlowState::Open(stream)) = state {
-            if stream.matches_syn(*direction, packet.tcp_sequence) {
-                return Ok(stream.id);
-            }
-            if stream.missing_peer_syn(*direction) && !self.cache.has_stream_packets(stream.id) {
-                // Both peers can send a plain SYN before the handshake reply.
-                SynLookup::Crossing
-            } else {
-                self.cache.mark_stream_closed(stream.id);
-                self.cache.clear_stream_packets(stream.id);
-                SynLookup::New
-            }
-        } else if let Some(FlowState::Opening(prior)) = state {
-            // A retry after a warm close must keep its decision to start
-            // fresh, even while the old row awaits its deferred update.
-            if prior.closed {
-                SynLookup::New
-            } else {
-                prior.lookup
-            }
-        } else {
-            SynLookup::Cold
-        };
-
-        // Keep a pending handshake over a failed insert. Only rotation links
-        // segments; a fresh TCP generation starts at segment one.
-        self.cache.streams.begin(
-            key,
-            PendingSyn {
-                direction: *direction,
-                sequence: packet.tcp_sequence,
-                lookup,
-                closed: false,
-            },
-        );
-        self.find_stream_id(key, packet, direction, service_id)
-            .await
     }
 
     pub async fn process_packet(
@@ -421,10 +371,49 @@ impl PacketProcessor {
         }
 
         let target = if is_syn {
-            Some(
-                self.start_new_stream(key, &packet, &direction, service_id)
-                    .await?,
+            let now = Instant::now();
+            match self.cache.streams.on_syn(
+                key,
+                direction,
+                packet.tcp_sequence,
+                packet.timestamp_seconds as i64,
+                now,
+            ) {
+                SynOutcome::Reuse(id) => Some(id),
+                SynOutcome::Fold(id) => {
+                    let total = metrics::TCP_GENERATION_FOLDS.load(Ordering::Relaxed);
+                    metrics::rate_limited_log("tcp-generation-fold", total, || {
+                        format!("{} folded into the young open generation", key.describe())
+                    });
+                    Some(id)
+                }
+                SynOutcome::Pending { .. } => {
+                    if packet.payload.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            self.find_stream_id(key, &packet, &direction, service_id)
+                                .await?,
+                        )
+                    }
+                }
+            }
+        } else if packet.payload.is_empty()
+            && is_tcp
+            && ethernet::tcp_is_ack_only(packet.tcp_flags)
+            && matches!(
+                self.cache.streams.state(key),
+                Some(FlowState::Opening(handshake))
+                    if handshake.is_completed_by(direction, packet.tcp_sequence)
+                        && handshake
+                            .previous_opened_at
+                            .is_none_or(|at| at.elapsed() >= MIN_GENERATION_AGE)
             )
+        {
+            // The third handshake packet opens the stream row, storing no packet row.
+            self.find_stream_id(key, &packet, &direction, service_id)
+                .await?;
+            None
         } else if packet.payload.is_empty() {
             None
         } else {
@@ -436,21 +425,8 @@ impl PacketProcessor {
         if is_tcp && ethernet::tcp_is_connection_close(packet.tcp_flags) {
             if let Some(id) = self.cache.streams.close(key) {
                 self.cache.mark_stream_closed(id);
-            } else {
-                let tuple = Self::normalized_tuple(&packet, &direction);
-                let retired = self
-                    .db
-                    .tcp_generation(&tuple, &key.agent_id, None)
-                    .await
-                    .map_err(Error::other)?;
-                // Preserve the id for peer data after a half-close. A SYN
-                // whose insert failed still owns its pending generation.
-                if let Some(stream) = retired {
-                    if self.cache.streams.state(key).is_none() {
-                        self.cache.streams.insert(key, stream);
-                    }
-                }
             }
+            // A close on a flow without a row has nothing to retire.
         }
 
         // Control-only packets can open or close a stream without storing a packet row.
@@ -1117,15 +1093,7 @@ mod tests {
         let pkt = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
         let key = FlowKey::new(&pkt, Arc::from("a"));
         let cache = crate::cache::StreamsCache::new(60);
-        cache.insert(
-            &key,
-            CachedStream {
-                id: 7,
-                inbound_syn: Some(42),
-                outbound_syn: None,
-                accepts_peer_syn: true,
-            },
-        );
+        cache.insert(&key, CachedStream::opened(7, Some(42), None));
         let stream = cache.get(&key).unwrap();
         assert!(stream.matches_syn(Direction::Inbound, 42));
         assert!(!stream.matches_syn(Direction::Inbound, 43));
@@ -1169,10 +1137,197 @@ mod tests {
         )
     }
 
+    fn unreachable_db() -> DB {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(500))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        DB::new(pool)
+    }
+
+    fn local_context(agent_id: &str) -> PacketContext {
+        PacketContext {
+            agent_id: agent_id.to_string(),
+            machine_ip: "192.0.2.2".parse().unwrap(),
+        }
+    }
+
+    async fn cleanup_agent(db: &DB, agent_id: &str) -> u64 {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        sqlx::query(
+            "DELETE FROM packets WHERE stream_id IN (SELECT id FROM stream WHERE agent_id = $1)",
+        )
+        .bind(agent_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM stream WHERE agent_id = $1")
+            .bind(agent_id)
+            .execute(db.pool())
+            .await
+            .unwrap()
+            .rows_affected()
+    }
+
+    #[tokio::test]
+    async fn a_syn_opens_no_row_and_needs_no_database() {
+        use pnet::packet::tcp::TcpFlags;
+
+        let processor = tcp_test_processor(&unreachable_db());
+        let context = local_context("lazy-syn");
+        let mut syn = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        syn.tcp_flags = TcpFlags::SYN;
+        syn.tcp_sequence = 100;
+        syn.payload.clear();
+        let key = FlowKey::new(&syn, Arc::from(context.agent_id.as_str()));
+
+        processor.process_packet(syn, &context).await.unwrap();
+
+        assert!(processor.cache.streams.get(&key).is_none());
+        assert!(processor.cache.streams.is_pending(&key));
+    }
+
+    #[tokio::test]
+    async fn ten_thousand_syns_on_one_tuple_leave_one_pending_entry() {
+        use pnet::packet::tcp::TcpFlags;
+        use std::time::Instant;
+
+        let processor = tcp_test_processor(&unreachable_db());
+        let context = local_context("lazy-syn-flood");
+        let start = Instant::now();
+        for sequence in 0..10_000u32 {
+            let mut syn = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+            syn.tcp_flags = TcpFlags::SYN;
+            syn.tcp_sequence = sequence;
+            syn.payload.clear();
+            processor.process_packet(syn, &context).await.unwrap();
+        }
+        let elapsed = start.elapsed();
+
+        assert_eq!(processor.cache.streams.pending_len(), 1);
+        assert!(elapsed.as_secs() < 2, "flood took {:?}", elapsed);
+    }
+
+    #[tokio::test]
+    async fn a_rst_discards_a_pending_handshake() {
+        use pnet::packet::tcp::TcpFlags;
+
+        let processor = tcp_test_processor(&unreachable_db());
+        let context = local_context("lazy-rst");
+        let mut syn = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        syn.tcp_flags = TcpFlags::SYN;
+        syn.payload.clear();
+        let mut rst = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        rst.tcp_flags = TcpFlags::RST;
+        rst.payload.clear();
+        let key = FlowKey::new(&syn, Arc::from(context.agent_id.as_str()));
+
+        processor.process_packet(syn, &context).await.unwrap();
+        assert!(processor.cache.streams.is_pending(&key));
+        processor.process_packet(rst, &context).await.unwrap();
+
+        assert!(!processor.cache.streams.is_pending(&key));
+    }
+
+    #[tokio::test]
+    async fn a_pure_ack_of_a_known_flow_changes_nothing() {
+        use pnet::packet::tcp::TcpFlags;
+
+        let processor = tcp_test_processor(&unreachable_db());
+        let context = local_context("lazy-ack");
+        let mut ack = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        ack.tcp_flags = TcpFlags::ACK;
+        ack.tcp_sequence = 500;
+        ack.payload.clear();
+        let key = FlowKey::new(&ack, Arc::from(context.agent_id.as_str()));
+        processor
+            .cache
+            .streams
+            .insert(&key, CachedStream::opened(7, Some(100), None));
+
+        processor.process_packet(ack, &context).await.unwrap();
+
+        assert_eq!(processor.cache.streams.get(&key).unwrap().id, 7);
+    }
+
+    #[tokio::test]
+    async fn a_close_without_a_row_needs_no_database() {
+        use pnet::packet::tcp::TcpFlags;
+
+        let processor = tcp_test_processor(&unreachable_db());
+        let context = local_context("lazy-close");
+        let mut fin = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        fin.tcp_flags = TcpFlags::FIN | TcpFlags::ACK;
+        fin.payload.clear();
+
+        processor.process_packet(fin, &context).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_completing_ack_opens_the_row() {
+        use pnet::packet::tcp::TcpFlags;
+
+        let processor = tcp_test_processor(&unreachable_db());
+        let context = local_context("lazy-completing-ack");
+        let mut syn = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        syn.tcp_flags = TcpFlags::SYN;
+        syn.tcp_sequence = 100;
+        syn.payload.clear();
+        let mut ack = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        ack.tcp_flags = TcpFlags::ACK;
+        ack.tcp_sequence = 101;
+        ack.payload.clear();
+        let key = FlowKey::new(&syn, Arc::from(context.agent_id.as_str()));
+
+        processor.process_packet(syn, &context).await.unwrap();
+        assert!(processor.process_packet(ack, &context).await.is_err());
+
+        assert!(processor.cache.streams.is_pending(&key));
+    }
+
+    #[tokio::test]
+    async fn an_ack_that_does_not_complete_changes_nothing() {
+        use pnet::packet::tcp::TcpFlags;
+
+        let processor = tcp_test_processor(&unreachable_db());
+        let context = local_context("lazy-stray-ack");
+        let mut syn = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        syn.tcp_flags = TcpFlags::SYN;
+        syn.tcp_sequence = 100;
+        syn.payload.clear();
+        let mut ack = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        ack.tcp_flags = TcpFlags::ACK;
+        ack.tcp_sequence = 500;
+        ack.payload.clear();
+        let key = FlowKey::new(&syn, Arc::from(context.agent_id.as_str()));
+
+        processor.process_packet(syn, &context).await.unwrap();
+        processor.process_packet(ack, &context).await.unwrap();
+
+        assert!(processor.cache.streams.is_pending(&key));
+    }
+
+    #[tokio::test]
+    async fn a_syn_with_payload_opens_the_row() {
+        use pnet::packet::tcp::TcpFlags;
+
+        let processor = tcp_test_processor(&unreachable_db());
+        let context = local_context("lazy-syn-payload");
+        let mut syn = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        syn.tcp_flags = TcpFlags::SYN;
+        syn.tcp_sequence = 100;
+        let key = FlowKey::new(&syn, Arc::from(context.agent_id.as_str()));
+
+        assert!(processor.process_packet(syn, &context).await.is_err());
+
+        assert!(processor.cache.streams.is_pending(&key));
+    }
+
     #[tokio::test]
     #[ignore = "requires scratch PG (DATABASE_TEST_URL, Red Eye schema applied)"]
     async fn crossing_syns_and_cold_retransmission_live() {
         use pnet::packet::tcp::TcpFlags;
+        use std::time::Duration;
 
         let url = std::env::var("DATABASE_TEST_URL").expect("scratch database URL");
         let db = DB::new(sqlx::PgPool::connect(&url).await.unwrap());
@@ -1194,21 +1349,37 @@ mod tests {
             .process_packet(inbound.clone(), &context)
             .await
             .unwrap();
-        let id = first.cache.streams.get(&key).unwrap().id;
         first
             .process_packet(outbound.clone(), &context)
             .await
             .unwrap();
-        assert_eq!(first.cache.streams.get(&key).unwrap().id, id);
+        assert!(first.cache.streams.get(&key).is_none());
+        assert!(first.cache.streams.is_pending(&key));
+
+        let mut data = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        data.tcp_flags = TcpFlags::ACK;
+        data.tcp_sequence = inbound.tcp_sequence.wrapping_add(1);
+        first.process_packet(data.clone(), &context).await.unwrap();
+        let id = first.cache.streams.get(&key).unwrap().id;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let stored: (Option<i64>, Option<i64>) =
+            sqlx::query_as("SELECT tcp_syn_inbound, tcp_syn_outbound FROM stream WHERE id = $1")
+                .bind(id as i64)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(stored, (Some(4_000_000_001), Some(22)));
+
         // A fresh cache must recover each peer's original sequence and row id.
-        for syn in [&inbound, &outbound] {
-            let cold = tcp_test_processor(&db);
-            cold.process_packet(syn.clone(), &context).await.unwrap();
-            let stream = cold.cache.streams.get(&key).unwrap();
-            assert_eq!(stream.id, id);
-            assert!(stream.matches_syn(Direction::Inbound, inbound.tcp_sequence));
-            assert!(stream.matches_syn(Direction::Outbound, outbound.tcp_sequence));
-        }
+        let cold = tcp_test_processor(&db);
+        cold.process_packet(inbound.clone(), &context)
+            .await
+            .unwrap();
+        cold.process_packet(data.clone(), &context).await.unwrap();
+        let stream = cold.cache.streams.get(&key).unwrap();
+        assert_eq!(stream.id, id);
+        assert!(stream.matches_syn(Direction::Inbound, inbound.tcp_sequence));
+        assert!(stream.matches_syn(Direction::Outbound, outbound.tcp_sequence));
 
         // A starred continuation carries both initial sequences for recovery.
         sqlx::query("UPDATE stream SET favorite = true WHERE id = $1")
@@ -1235,25 +1406,49 @@ mod tests {
         cold.process_packet(inbound.clone(), &context)
             .await
             .unwrap();
+        cold.process_packet(data.clone(), &context).await.unwrap();
         assert_eq!(cold.cache.streams.get(&key).unwrap().id, rotated);
 
         // A new sequence on the same side starts an independent generation.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
         inbound.tcp_sequence += 1;
         let acknowledgement = inbound.tcp_sequence.wrapping_add(1);
-        cold.process_packet(inbound, &context).await.unwrap();
+        cold.process_packet(inbound.clone(), &context)
+            .await
+            .unwrap();
+        let mut newest_data = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        newest_data.tcp_flags = TcpFlags::ACK;
+        newest_data.tcp_sequence = acknowledgement;
+        cold.process_packet(newest_data, &context).await.unwrap();
         let newest = cold.cache.streams.get(&key).unwrap().id;
         assert_ne!(newest, rotated);
 
         // A valid reply confirms an opening even with no application data.
-        // A subsequent reverse-direction SYN cannot cross that handshake.
+        // A later reverse-direction SYN cannot cross that handshake.
         let mut reply = outbound.clone();
         reply.tcp_flags = TcpFlags::SYN | TcpFlags::ACK;
         reply.tcp_acknowledgement = acknowledgement;
         cold.process_packet(reply, &context).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
         outbound.tcp_sequence += 1;
-        cold.process_packet(outbound, &context).await.unwrap();
+        cold.process_packet(outbound.clone(), &context)
+            .await
+            .unwrap();
+        assert!(cold.cache.streams.is_pending(&key));
+        let mut reverse_data = packet("192.0.2.2", 80, "192.0.2.1", 41000, Protocol::TCP);
+        reverse_data.tcp_flags = TcpFlags::ACK;
+        reverse_data.tcp_sequence = outbound.tcp_sequence.wrapping_add(1);
+        cold.process_packet(reverse_data, &context).await.unwrap();
         let reverse = cold.cache.streams.get(&key).unwrap().id;
         assert_ne!(reverse, newest);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        sqlx::query(
+            "DELETE FROM packets WHERE stream_id IN (SELECT id FROM stream WHERE agent_id = $1)",
+        )
+        .bind(&context.agent_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
         let segments: Vec<(i64, Option<i64>, i32)> = sqlx::query_as(
             "DELETE FROM stream WHERE agent_id = $1 RETURNING id, continuation_of, segment_index",
         )
@@ -1271,6 +1466,7 @@ mod tests {
     #[ignore = "requires scratch PG (DATABASE_TEST_URL, Red Eye schema applied)"]
     async fn cold_tcp_generation_and_close_live() {
         use pnet::packet::tcp::TcpFlags;
+        use std::time::Duration;
 
         let url = std::env::var("DATABASE_TEST_URL").expect("scratch database URL");
         let db = DB::new(sqlx::PgPool::connect(&url).await.unwrap());
@@ -1298,7 +1494,7 @@ mod tests {
             .unwrap() as i64
         };
         let stale = seed(owners[0], Protocol::TCP).await;
-        seed(owners[0], Protocol::TCP).await;
+        let second = seed(owners[0], Protocol::TCP).await;
         let other_tcp = seed(owners[1], Protocol::TCP).await;
         let udp = seed(owners[0], Protocol::UDP).await;
         let active_ids = async || {
@@ -1319,14 +1515,31 @@ mod tests {
             .process_packet(syn.clone(), &context)
             .await
             .unwrap();
+        assert!(processor.cache.streams.get(&key).is_none());
+        assert_eq!(active_ids().await, [stale, second, other_tcp, udp]);
+
+        let mut data = syn.clone();
+        data.tcp_flags = TcpFlags::ACK;
+        data.tcp_sequence = syn.tcp_sequence.wrapping_add(1);
+        data.payload = vec![1];
+        processor.process_packet(data, &context).await.unwrap();
         let new_id = processor.cache.streams.get(&key).unwrap().id;
+        tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(active_ids().await, [other_tcp, udp, new_id as i64]);
 
-        let cold = tcp_test_processor(&db);
         let mut fin = syn;
         fin.tcp_flags = TcpFlags::FIN | TcpFlags::ACK;
+        let cold = tcp_test_processor(&db);
         cold.process_packet(fin.clone(), &context).await.unwrap();
-        assert_eq!(cold.cache.streams.get(&key).unwrap().id, new_id);
+        assert!(cold.cache.streams.get(&key).is_none());
+        assert_eq!(active_ids().await, [other_tcp, udp, new_id as i64]);
+
+        processor
+            .process_packet(fin.clone(), &context)
+            .await
+            .unwrap();
+        assert_eq!(processor.cache.streams.get(&key).unwrap().id, new_id);
+        tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(active_ids().await, [other_tcp, udp]);
 
         // Historical rows can still carry an active flag after a newer
@@ -1351,15 +1564,11 @@ mod tests {
         let cold = tcp_test_processor(&db);
         cold.process_packet(fin.clone(), &context).await.unwrap();
         assert!(cold.cache.streams.get(&key).is_none());
-        assert_eq!(active_ids().await, [other_tcp, udp]);
+        // A cold close has no cache entry, so the revived row stays untouched.
+        assert_eq!(active_ids().await, [stale, other_tcp, udp]);
         fin.src_port += 1;
         cold.process_packet(fin, &context).await.unwrap();
-        let removed = sqlx::query("DELETE FROM stream WHERE agent_id = ANY($1)")
-            .bind(&owners[..])
-            .execute(db.pool())
-            .await
-            .unwrap()
-            .rows_affected();
+        let removed = cleanup_agent(&db, owners[0]).await + cleanup_agent(&db, owners[1]).await;
         assert_eq!(removed, 5, "a control-only close must not create a stream");
     }
 
@@ -1367,6 +1576,7 @@ mod tests {
     #[ignore = "requires scratch PG (DATABASE_TEST_URL, Red Eye schema applied)"]
     async fn repeated_syn_and_reused_tuple_live() {
         use pnet::packet::tcp::TcpFlags;
+        use std::time::Duration;
 
         let url = std::env::var("DATABASE_TEST_URL").expect("scratch database URL");
         let db = DB::new(sqlx::PgPool::connect(&url).await.unwrap());
@@ -1387,6 +1597,15 @@ mod tests {
             processor.process_packet(syn.clone(), &context),
         )
         .unwrap();
+        assert!(cache.streams.get(&key).is_none());
+        let mut data = syn.clone();
+        data.tcp_flags = TcpFlags::ACK;
+        data.tcp_sequence = syn.tcp_sequence.wrapping_add(1);
+        data.payload = b"data".to_vec();
+        processor
+            .process_packet(data.clone(), &context)
+            .await
+            .unwrap();
         let first = cache.streams.get(&key).unwrap().id;
         processor
             .process_packet(syn.clone(), &context)
@@ -1396,9 +1615,18 @@ mod tests {
 
         // A new handshake has its own ISN even when the first session
         // never sent data and the capture missed its close.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
         syn.tcp_sequence += 1;
         processor
             .process_packet(syn.clone(), &context)
+            .await
+            .unwrap();
+        let mut second_data = syn.clone();
+        second_data.tcp_flags = TcpFlags::ACK;
+        second_data.tcp_sequence = syn.tcp_sequence.wrapping_add(1);
+        second_data.payload = b"data".to_vec();
+        processor
+            .process_packet(second_data, &context)
             .await
             .unwrap();
         let second = cache.streams.get(&key).unwrap().id;
@@ -1414,6 +1642,14 @@ mod tests {
         );
         processor
             .process_packet(syn.clone(), &context)
+            .await
+            .unwrap();
+        let mut third_data = syn.clone();
+        third_data.tcp_flags = TcpFlags::ACK;
+        third_data.tcp_sequence = syn.tcp_sequence.wrapping_add(1);
+        third_data.payload = b"data".to_vec();
+        processor
+            .process_packet(third_data, &context)
             .await
             .unwrap();
         let third = cache.streams.get(&key).unwrap().id;
@@ -1459,8 +1695,8 @@ mod tests {
             .await,
             None
         );
-        // An insert failure on a new SYN must not send the next payload to
-        // the old row while its deferred close is still pending.
+        // A payload behind a pending handshake must not fall back
+        // to the old row while that handshake waits.
         let offline_db = DB::new(sqlx::PgPool::connect_lazy(&url).unwrap());
         offline_db.pool().close().await;
         let offline = PacketProcessor::new(
@@ -1470,14 +1706,15 @@ mod tests {
             processor.batch_tx.clone(),
             processor.retention.clone(),
         );
+        tokio::time::sleep(Duration::from_millis(1100)).await;
         syn.tcp_sequence += 1;
+        offline.process_packet(syn.clone(), &context).await.unwrap();
+        assert!(cache.streams.is_pending(&key));
+        data.tcp_sequence = syn.tcp_sequence.wrapping_add(1);
         offline
-            .process_packet(syn.clone(), &context)
+            .process_packet(data.clone(), &context)
             .await
             .unwrap_err();
-        let mut data = syn.clone();
-        data.tcp_flags = TcpFlags::ACK;
-        data.payload = b"data".to_vec();
         let recovered = processor
             .find_stream_id(&key, &data, &Direction::Inbound, 1)
             .await
@@ -1488,27 +1725,508 @@ mod tests {
             .get(&key)
             .unwrap()
             .matches_syn(Direction::Inbound, syn.tcp_sequence));
+
         // A half-close can arrive while a SYN is pending. Recover its peer
         // data, then treat the next handshake as a separate connection.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
         syn.tcp_sequence += 1;
-        offline
-            .process_packet(syn.clone(), &context)
-            .await
-            .unwrap_err();
+        offline.process_packet(syn.clone(), &context).await.unwrap();
+        assert!(cache.streams.is_pending(&key));
         let mut close = syn.clone();
         close.tcp_flags = TcpFlags::FIN | TcpFlags::ACK;
         processor.process_packet(close, &context).await.unwrap();
+        assert!(cache.streams.get(&key).is_none());
+        assert!(!cache.streams.is_pending(&key));
         let closed = processor
             .find_stream_id(&key, &data, &Direction::Inbound, 1)
             .await
             .unwrap();
-        assert!(cache.streams.get(&key).unwrap().inbound_syn.is_none());
-        processor.process_packet(syn, &context).await.unwrap();
+        assert_eq!(closed, recovered);
+        syn.tcp_sequence += 1;
+        processor
+            .process_packet(syn.clone(), &context)
+            .await
+            .unwrap();
+        let mut last_data = syn.clone();
+        last_data.tcp_flags = TcpFlags::ACK;
+        last_data.tcp_sequence = syn.tcp_sequence.wrapping_add(1);
+        last_data.payload = b"data".to_vec();
+        processor.process_packet(last_data, &context).await.unwrap();
         assert_ne!(cache.streams.get(&key).unwrap().id, closed);
+        cleanup_agent(&db, &context.agent_id).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires scratch PG (DATABASE_TEST_URL, Red Eye schema applied)"]
+    async fn handshake_without_payload_opens_one_row_live() {
+        use pnet::packet::tcp::TcpFlags;
+
+        let url = std::env::var("DATABASE_TEST_URL").expect("scratch database URL");
+        let db = DB::new(sqlx::PgPool::connect(&url).await.unwrap());
+        let processor = tcp_test_processor(&db);
+        let context = PacketContext {
+            agent_id: format!("handshake-ack-{}", uuid::Uuid::new_v4()),
+            machine_ip: "192.0.2.2".parse().unwrap(),
+        };
+        let mut syn = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        syn.tcp_flags = TcpFlags::SYN;
+        syn.tcp_sequence = 100;
+        syn.payload.clear();
+        let key = FlowKey::new(&syn, Arc::from(context.agent_id.as_str()));
+        processor
+            .process_packet(syn.clone(), &context)
+            .await
+            .unwrap();
+
+        let mut syn_ack = packet("192.0.2.2", 80, "192.0.2.1", 41000, Protocol::TCP);
+        syn_ack.tcp_flags = TcpFlags::SYN | TcpFlags::ACK;
+        syn_ack.tcp_sequence = 200;
+        syn_ack.tcp_acknowledgement = 101;
+        syn_ack.payload.clear();
+        processor.process_packet(syn_ack, &context).await.unwrap();
+
+        let mut stray = syn.clone();
+        stray.tcp_flags = TcpFlags::ACK;
+        stray.tcp_sequence = 500;
+        processor.process_packet(stray, &context).await.unwrap();
+        assert!(processor.cache.streams.get(&key).is_none());
+        assert!(processor.cache.streams.is_pending(&key));
+
+        let mut ack = syn.clone();
+        ack.tcp_flags = TcpFlags::ACK;
+        ack.tcp_sequence = 101;
+        processor.process_packet(ack, &context).await.unwrap();
+        assert!(processor.cache.streams.get(&key).is_some());
+
+        let rows: Vec<(Option<i64>, bool)> =
+            sqlx::query_as("SELECT tcp_syn_inbound, active FROM stream WHERE agent_id = $1")
+                .bind(&context.agent_id)
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, Some(100));
+        assert!(rows[0].1);
         sqlx::query("DELETE FROM stream WHERE agent_id = $1")
             .bind(&context.agent_id)
             .execute(db.pool())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires scratch PG (DATABASE_TEST_URL, Red Eye schema applied)"]
+    async fn a_bare_handshake_right_after_a_close_waits_a_second_live() {
+        use pnet::packet::tcp::TcpFlags;
+        use std::time::Duration;
+
+        let url = std::env::var("DATABASE_TEST_URL").expect("scratch database URL");
+        let db = DB::new(sqlx::PgPool::connect(&url).await.unwrap());
+        let processor = tcp_test_processor(&db);
+        let context = PacketContext {
+            agent_id: format!("bare-ack-{}", uuid::Uuid::new_v4()),
+            machine_ip: "192.0.2.2".parse().unwrap(),
+        };
+        let mut syn = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        syn.tcp_flags = TcpFlags::SYN;
+        syn.tcp_sequence = 100;
+        syn.payload.clear();
+        let key = FlowKey::new(&syn, Arc::from(context.agent_id.as_str()));
+        processor
+            .process_packet(syn.clone(), &context)
+            .await
+            .unwrap();
+
+        let mut ack = syn.clone();
+        ack.tcp_flags = TcpFlags::ACK;
+        ack.tcp_sequence = 101;
+        processor.process_packet(ack, &context).await.unwrap();
+        assert!(processor.cache.streams.get(&key).is_some());
+
+        let mut rst = syn.clone();
+        rst.tcp_flags = TcpFlags::RST;
+        rst.tcp_sequence = 102;
+        processor.process_packet(rst, &context).await.unwrap();
+
+        let mut next = syn.clone();
+        next.tcp_sequence = 200;
+        processor
+            .process_packet(next.clone(), &context)
+            .await
+            .unwrap();
+        let mut next_ack = next.clone();
+        next_ack.tcp_flags = TcpFlags::ACK;
+        next_ack.tcp_sequence = 201;
+        processor
+            .process_packet(next_ack.clone(), &context)
+            .await
+            .unwrap();
+
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM stream WHERE agent_id = $1")
+            .bind(&context.agent_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert!(processor.cache.streams.is_pending(&key));
+
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        processor.process_packet(next_ack, &context).await.unwrap();
+
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM stream WHERE agent_id = $1")
+            .bind(&context.agent_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, 2);
+        cleanup_agent(&db, &context.agent_id).await;
+    }
+
+    #[tokio::test]
+    async fn syn_flood_on_one_tuple_needs_no_database_live() {
+        use pnet::packet::tcp::TcpFlags;
+        use std::time::{Duration, Instant};
+
+        let processor = tcp_test_processor(&unreachable_db());
+        let context = local_context("lazy-syn-flood-live");
+        let mut syn = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        syn.tcp_flags = TcpFlags::SYN;
+        syn.payload.clear();
+        let start = Instant::now();
+        for sequence in 0..10_000u32 {
+            syn.tcp_sequence = sequence;
+            processor
+                .process_packet(syn.clone(), &context)
+                .await
+                .unwrap();
+        }
+        let elapsed = start.elapsed();
+
+        assert_eq!(processor.cache.streams.pending_len(), 1);
+        assert!(elapsed < Duration::from_secs(2), "flood took {:?}", elapsed);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires scratch PG (DATABASE_TEST_URL, Red Eye schema applied)"]
+    async fn syn_and_payload_pairs_open_at_most_one_row_per_second_live() {
+        use pnet::packet::tcp::TcpFlags;
+        use std::time::{Duration, Instant};
+
+        let url = std::env::var("DATABASE_TEST_URL").expect("scratch database URL");
+        let db = DB::new(sqlx::PgPool::connect(&url).await.unwrap());
+        let processor = tcp_test_processor(&db);
+        let context = PacketContext {
+            agent_id: format!("pair-rate-{}", uuid::Uuid::new_v4()),
+            machine_ip: "192.0.2.2".parse().unwrap(),
+        };
+        let mut syn = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        syn.tcp_flags = TcpFlags::SYN;
+        syn.payload.clear();
+        let mut payloads = 0u64;
+        let mut sequence = 0u32;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(2200) {
+            syn.tcp_sequence = sequence;
+            processor
+                .process_packet(syn.clone(), &context)
+                .await
+                .unwrap();
+            let mut data = syn.clone();
+            data.tcp_flags = TcpFlags::ACK;
+            data.tcp_sequence = sequence.wrapping_add(1);
+            data.payload = b"x".to_vec();
+            processor.process_packet(data, &context).await.unwrap();
+            payloads += 1;
+            sequence += 1;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM stream WHERE agent_id = $1")
+            .bind(&context.agent_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert!(rows <= 3, "opened {} rows in 2.2 s", rows);
+        let packets: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM packets p JOIN stream s ON s.id = p.stream_id WHERE s.agent_id = $1",
+        )
+        .bind(&context.agent_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(packets, payloads as i64);
+        cleanup_agent(&db, &context.agent_id).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires scratch PG (DATABASE_TEST_URL, Red Eye schema applied)"]
+    async fn a_syn_with_payload_opens_the_row_and_stores_it_live() {
+        use pnet::packet::tcp::TcpFlags;
+        use std::time::Duration;
+
+        let url = std::env::var("DATABASE_TEST_URL").expect("scratch database URL");
+        let db = DB::new(sqlx::PgPool::connect(&url).await.unwrap());
+        let processor = tcp_test_processor(&db);
+        let context = PacketContext {
+            agent_id: format!("syn-payload-{}", uuid::Uuid::new_v4()),
+            machine_ip: "192.0.2.2".parse().unwrap(),
+        };
+        let mut syn = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        syn.tcp_flags = TcpFlags::SYN;
+        syn.tcp_sequence = 100;
+        let key = FlowKey::new(&syn, Arc::from(context.agent_id.as_str()));
+        processor.process_packet(syn, &context).await.unwrap();
+        let id = processor.cache.streams.get(&key).unwrap().id;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let rows: Vec<(i64, Option<i64>)> =
+            sqlx::query_as("SELECT id, tcp_syn_inbound FROM stream WHERE agent_id = $1")
+                .bind(&context.agent_id)
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, Some(100));
+        let packets: i64 = sqlx::query_scalar("SELECT count(*) FROM packets WHERE stream_id = $1")
+            .bind(id as i64)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(packets, 1);
+        cleanup_agent(&db, &context.agent_id).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires scratch PG (DATABASE_TEST_URL, Red Eye schema applied)"]
+    async fn a_crossing_handshake_keeps_the_row_it_rejoins_live() {
+        use pnet::packet::tcp::TcpFlags;
+        use std::time::Duration;
+
+        let url = std::env::var("DATABASE_TEST_URL").expect("scratch database URL");
+        let db = DB::new(sqlx::PgPool::connect(&url).await.unwrap());
+        let processor = tcp_test_processor(&db);
+        let context = PacketContext {
+            agent_id: format!("crossing-keep-{}", uuid::Uuid::new_v4()),
+            machine_ip: "192.0.2.2".parse().unwrap(),
+        };
+        let seeded = db
+            .create_stream(
+                "192.0.2.2",
+                80,
+                "192.0.2.1",
+                41000,
+                &Protocol::TCP,
+                &ethernet::IpVersion::IPv4,
+                1,
+                1,
+                Some(&context.agent_id),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let mut inbound = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        inbound.tcp_flags = TcpFlags::SYN;
+        inbound.tcp_sequence = 100;
+        inbound.payload.clear();
+        let mut outbound = packet("192.0.2.2", 80, "192.0.2.1", 41000, Protocol::TCP);
+        outbound.tcp_flags = TcpFlags::SYN;
+        outbound.tcp_sequence = 200;
+        outbound.payload.clear();
+        let key = FlowKey::new(&inbound, Arc::from(context.agent_id.as_str()));
+        processor
+            .process_packet(inbound.clone(), &context)
+            .await
+            .unwrap();
+        processor.process_packet(outbound, &context).await.unwrap();
+        let mut data = inbound;
+        data.tcp_flags = TcpFlags::ACK;
+        data.tcp_sequence = 101;
+        data.payload = vec![1];
+        processor.process_packet(data, &context).await.unwrap();
+        let cached = processor.cache.streams.get(&key).unwrap().id;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        if cached == seeded {
+            let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM stream WHERE agent_id = $1")
+                .bind(&context.agent_id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+            assert_eq!(rows, 1);
+            let row: (bool, Option<i64>, Option<i64>) = sqlx::query_as(
+                "SELECT active, tcp_syn_inbound, tcp_syn_outbound FROM stream WHERE id = $1",
+            )
+            .bind(seeded as i64)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert!(row.0);
+            assert_eq!(row.1, Some(100));
+            assert_eq!(row.2, Some(200));
+        } else {
+            let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM stream WHERE agent_id = $1")
+                .bind(&context.agent_id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+            assert_eq!(rows, 2);
+            let active: bool = sqlx::query_scalar("SELECT active FROM stream WHERE id = $1")
+                .bind(seeded as i64)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+            assert!(!active);
+        }
+        cleanup_agent(&db, &context.agent_id).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires scratch PG (DATABASE_TEST_URL, Red Eye schema applied)"]
+    async fn payload_after_an_expired_handshake_opens_a_row_live() {
+        use pnet::packet::tcp::TcpFlags;
+        use std::time::{Duration, Instant};
+
+        let url = std::env::var("DATABASE_TEST_URL").expect("scratch database URL");
+        let db = DB::new(sqlx::PgPool::connect(&url).await.unwrap());
+        let processor = tcp_test_processor(&db);
+        let context = PacketContext {
+            agent_id: format!("expired-syn-{}", uuid::Uuid::new_v4()),
+            machine_ip: "192.0.2.2".parse().unwrap(),
+        };
+        let mut syn = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        syn.tcp_flags = TcpFlags::SYN;
+        syn.tcp_sequence = 100;
+        syn.payload.clear();
+        let key = FlowKey::new(&syn, Arc::from(context.agent_id.as_str()));
+        processor
+            .process_packet(syn.clone(), &context)
+            .await
+            .unwrap();
+        assert!(processor.cache.streams.is_pending(&key));
+
+        let (removed, last) = processor
+            .cache
+            .streams
+            .expire_pending(Instant::now() + Duration::from_secs(11));
+        assert_eq!(removed, 1);
+        assert_eq!(last.as_ref(), Some(&key));
+
+        let mut data = syn;
+        data.tcp_flags = TcpFlags::ACK;
+        data.tcp_sequence = 101;
+        data.payload = b"x".to_vec();
+        processor.process_packet(data, &context).await.unwrap();
+        let id = processor.cache.streams.get(&key).unwrap().id;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM stream WHERE agent_id = $1")
+            .bind(&context.agent_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+        let packets: i64 = sqlx::query_scalar("SELECT count(*) FROM packets WHERE stream_id = $1")
+            .bind(id as i64)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(packets, 1);
+        cleanup_agent(&db, &context.agent_id).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "load probe, run with --nocapture"]
+    async fn syn_flood_keeps_the_packet_rate_probe() {
+        use pnet::packet::tcp::TcpFlags;
+        use std::time::{Duration, Instant};
+
+        let processor = tcp_test_processor(&unreachable_db());
+        let context = local_context("syn-flood-rate");
+        let mut syn = packet("192.0.2.1", 41000, "192.0.2.2", 80, Protocol::TCP);
+        syn.tcp_flags = TcpFlags::SYN;
+        syn.tcp_sequence = 0;
+        syn.payload.clear();
+        let key = FlowKey::new(&syn, Arc::from(context.agent_id.as_str()));
+        let old = CachedStream {
+            opened_at: Some(Instant::now() - Duration::from_secs(2)),
+            ..CachedStream::opened(7, Some(0), None)
+        };
+        processor.cache.streams.insert(&key, old);
+
+        let start = Instant::now();
+        for _ in 0..300_000u32 {
+            processor
+                .process_packet(syn.clone(), &context)
+                .await
+                .unwrap();
+        }
+        let reuse = start.elapsed();
+
+        let start = Instant::now();
+        for sequence in 1..=300_000u32 {
+            syn.tcp_sequence = sequence;
+            processor
+                .process_packet(syn.clone(), &context)
+                .await
+                .unwrap();
+        }
+        let pending = start.elapsed();
+        let reuse_rate = 300_000.0 / reuse.as_secs_f64();
+        let pending_rate = 300_000.0 / pending.as_secs_f64();
+        println!(
+            "reuse path: {:.0} SYN/s ({:?}); pending path: {:.0} SYN/s ({:?})",
+            reuse_rate, reuse, pending_rate, pending
+        );
+        assert!(
+            pending < Duration::from_secs(3),
+            "pending path took {:?}",
+            pending
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "load probe, run with --nocapture"]
+    async fn distinct_tuple_flood_stops_at_the_cap_probe() {
+        use crate::cache::streams::PENDING_CAP;
+        use std::time::Instant;
+
+        fn vm_rss_kb() -> u64 {
+            std::fs::read_to_string("/proc/self/status")
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("VmRSS:"))
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|kb| kb.parse().ok())
+                .unwrap()
+        }
+
+        let cache = crate::cache::StreamsCache::new(60);
+        let before = vm_rss_kb();
+        let now = Instant::now();
+        for i in 0..2_000_000u32 {
+            let mut pkt = packet(
+                "192.0.2.1",
+                (i & 0xffff) as u16,
+                "192.0.2.2",
+                80,
+                Protocol::TCP,
+            );
+            pkt.src_ip =
+                std::net::Ipv4Addr::new(10, (i >> 16) as u8, (i >> 8) as u8, i as u8).into();
+            let key = FlowKey::new(&pkt, Arc::from("syn-flood-cap"));
+            cache.on_syn(&key, Direction::Inbound, i, 0, now);
+        }
+        let after = vm_rss_kb();
+        let growth_kb = after.saturating_sub(before);
+        println!(
+            "pending_len: {}; VmRSS {} to {} KB (+{} KB)",
+            cache.pending_len(),
+            before,
+            after,
+            growth_kb
+        );
+        assert_eq!(cache.pending_len(), PENDING_CAP);
+        assert!(growth_kb < 600_000, "grew {} KB", growth_kb);
     }
 }

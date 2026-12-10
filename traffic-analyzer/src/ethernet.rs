@@ -68,6 +68,17 @@ pub fn tcp_is_connection_close(flags: TcpFlagsBits) -> bool {
     flags & (TcpFlags::FIN | TcpFlags::RST) != 0
 }
 
+pub fn tcp_is_ack_only(flags: TcpFlagsBits) -> bool {
+    flags & TcpFlags::ACK != 0 && flags & (TcpFlags::SYN | TcpFlags::FIN | TcpFlags::RST) == 0
+}
+
+/// A payload-less ACK can complete a handshake but stores no packet row.
+pub fn tcp_is_pure_ack(packet: &PacketInfo) -> bool {
+    packet.protocol == Protocol::TCP
+        && packet.payload.is_empty()
+        && tcp_is_ack_only(packet.tcp_flags)
+}
+
 /// Processes a pcap packet, extracting the payload and metadata
 pub fn parse_packet(timestamp: (u64, u64), packet: Vec<u8>) -> Option<PacketInfo> {
     // Convert timestamp
@@ -196,8 +207,9 @@ fn process_tcp_packet(
         let flags = tcp_packet.get_flags();
 
         // Opening, handshake replies and closes reach the lifecycle even
-        // without payload. Empty plain ACKs have no lifecycle work.
-        let is_control = flags & TcpFlags::SYN != 0 || tcp_is_connection_close(flags);
+        // without payload; the handshake's third packet is a payload-less ACK.
+        let is_control =
+            flags & (TcpFlags::SYN | TcpFlags::ACK) != 0 || tcp_is_connection_close(flags);
 
         if !payload.is_empty() || is_control {
             return Some(PacketInfo {
@@ -309,8 +321,7 @@ mod tests {
         use pnet::packet::tcp::MutableTcpPacket;
 
         // Build a minimal Ethernet + IPv4 + TCP frame with a plain SYN and
-        // no payload; parse_packet must return it (with flags), while a pure
-        // ACK with no payload must be dropped as before.
+        // no payload; parse_packet must also return a pure ACK with no payload.
         let build = |flags: u8| -> Vec<u8> {
             let tcp_len = 20;
             let mut buf = vec![0u8; 14 + 20 + tcp_len];
@@ -348,7 +359,54 @@ mod tests {
         assert!(tcp_is_connection_close(fin.tcp_flags));
         assert!(fin.payload.is_empty());
 
-        // Pure ACK, no payload -> dropped (unchanged pre-existing behavior)
-        assert!(parse_packet((0, 1_700_000_000), build(0x10)).is_none());
+        // Pure ACK, no payload: emitted so it can complete a handshake
+        let ack = parse_packet((0, 1_700_000_000), build(0x10)).expect("pure ACK must be parsed");
+        assert!(tcp_is_pure_ack(&ack));
+        assert!(ack.payload.is_empty());
+    }
+
+    #[test]
+    fn tcp_is_pure_ack_needs_only_the_ack_flag() {
+        assert!(tcp_is_ack_only(0x10));
+        assert!(tcp_is_pure_ack(&packet_with(0x10, Vec::new())));
+        for flags in [0x02, 0x12, 0x11, 0x04, 0x14] {
+            assert!(!tcp_is_ack_only(flags), "flags {flags:#04x}");
+        }
+        assert!(!tcp_is_pure_ack(&packet_with(0x10, vec![1])));
+    }
+
+    fn packet_with(flags: u8, payload: Vec<u8>) -> PacketInfo {
+        PacketInfo {
+            payload,
+            timestamp_seconds: 0,
+            timestamp_microseconds: 0,
+            src_ip: "192.0.2.1".parse().unwrap(),
+            src_port: 41000,
+            dst_ip: "192.0.2.2".parse().unwrap(),
+            dst_port: 80,
+            protocol: Protocol::TCP,
+            ip_version: IpVersion::IPv4,
+            stream_id: None,
+            tcp_flags: flags,
+            tcp_sequence: 0,
+            tcp_acknowledgement: 0,
+            ttl: 64,
+        }
+    }
+
+    #[test]
+    fn payload_less_udp_is_still_dropped() {
+        // Minimal Ethernet + IPv4 + UDP frame with no payload.
+        let mut buf = vec![0u8; 14 + 20 + 8];
+        buf[12] = 0x08;
+        buf[13] = 0x00;
+        buf[14] = 0x45;
+        let total = 20 + 8;
+        buf[16] = (total >> 8) as u8;
+        buf[17] = total as u8;
+        buf[23] = 0x11; // UDP
+        buf[38] = 0;
+        buf[39] = 8; // UDP header length, no payload
+        assert!(parse_packet((0, 1_700_000_000), buf).is_none());
     }
 }

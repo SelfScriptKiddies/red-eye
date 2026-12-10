@@ -29,8 +29,8 @@ pub struct Cache {
     /// Registry entries by agent_id (warm from agent_config, updated by
     /// AgentConfigSnapshot updates).
     pub agent_registry: Arc<RwLock<HashMap<String, AgentRegistryEntry>>>,
-    /// TCP lifecycle: stream ids seen closing (FIN/RST) or retired by a new
-    /// SYN on the same tuple, waiting for the batch flusher to run the
+    /// TCP lifecycle: stream ids seen closing (FIN/RST) or retired when the
+    /// next generation opened, waiting for the batch flusher to run the
     /// deferred `UPDATE stream SET active = false`.
     closed_streams: Arc<DashMap<usize, ()>>,
     /// Per-stream data-packet position counter for the DSL's
@@ -134,10 +134,6 @@ impl Cache {
             .entry(stream_id)
             .or_insert(AtomicU64::new(0));
         counter.fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    pub fn has_stream_packets(&self, stream_id: usize) -> bool {
-        self.stream_packet_counts.contains_key(&stream_id)
     }
 
     /// Drop a stream's counter with the stream's cache entry (a retired
