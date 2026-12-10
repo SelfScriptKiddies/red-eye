@@ -29,6 +29,18 @@ pub struct ApplicationConfig {
     )]
     pub nats_info_subject: String,
 
+    #[source(
+        clap(
+            long = "metrics-bind",
+            help = "Address to serve metrics on",
+            help_heading = "Metrics"
+        ),
+        env = "METRICS_BIND",
+        config = "metrics.bind",
+        default = "0.0.0.0:8002"
+    )]
+    pub metrics_bind: String,
+
     /// Database config
     #[source(
         clap(

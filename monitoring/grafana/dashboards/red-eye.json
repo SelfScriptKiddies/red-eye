@@ -85,6 +85,34 @@
       "gridPos": { "h": 8, "w": 24, "x": 0, "y": 20 },
       "targets": [{ "expr": "sum by (direction) (increase(red_eye_flag_matches_total[1m]))", "legendFormat": "{{direction}}", "refId": "A" }],
       "fieldConfig": { "defaults": { "unit": "short", "custom": { "fillOpacity": 15 } } }
+    },
+    {
+      "type": "timeseries",
+      "title": "TCP pending handshakes",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 28 },
+      "targets": [
+        { "expr": "red_eye_analyzer_tcp_pending_handshakes", "legendFormat": "pending", "refId": "A" },
+        { "expr": "red_eye_analyzer_tcp_pending_handshake_limit", "legendFormat": "cap", "refId": "B" }
+      ],
+      "fieldConfig": { "defaults": { "color": { "mode": "palette-classic" }, "custom": { "fillOpacity": 15, "thresholdsStyle": { "mode": "line" } }, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 800000 }] } } }
+    },
+    {
+      "type": "timeseries",
+      "title": "Half-open handshakes (rate)",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 28 },
+      "targets": [{ "expr": "rate(red_eye_analyzer_tcp_handshake_timeouts_total[1m])", "legendFormat": "expired/s", "refId": "A" }],
+      "fieldConfig": { "defaults": { "color": { "fixedColor": "#ff6c6c", "mode": "fixed" }, "custom": { "fillOpacity": 15 } } }
+    },
+    {
+      "type": "timeseries",
+      "title": "Handshake pressure (rate)",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 28 },
+      "targets": [
+        { "expr": "rate(red_eye_analyzer_tcp_pending_handshake_evictions_total[1m])", "legendFormat": "cap evictions/s", "refId": "A" },
+        { "expr": "rate(red_eye_analyzer_tcp_generation_folds_total[1m])", "legendFormat": "folded SYN/s", "refId": "B" },
+        { "expr": "rate(red_eye_analyzer_tcp_lane_overflow_drops_total[1m])", "legendFormat": "lane drops/s", "refId": "C" }
+      ],
+      "fieldConfig": { "defaults": { "color": { "mode": "palette-classic" }, "custom": { "fillOpacity": 15 } } }
     }
   ],
   "refresh": "10s",

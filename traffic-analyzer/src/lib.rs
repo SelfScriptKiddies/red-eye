@@ -474,6 +474,8 @@ pub async fn run() {
 
     let cache = Arc::new(cache::Cache::new(config.cache_stream_ttl_secs));
 
+    metrics::spawn_metrics_listener(config.metrics_bind.clone(), cache.streams.clone());
+
     // Pending handshakes hold no row, so a flood cannot be reaped by rows.
     tokio::spawn({
         let cache = cache.clone();
