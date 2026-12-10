@@ -60,7 +60,11 @@ impl RoutedSyns {
     pub(crate) fn mark(&mut self, key: &FlowKey, now: Instant) {
         self.seen.insert(key.clone(), now);
         self.order.push_back((now, key.clone()));
-        while let Some((at, queued)) = self.order.front() {
+        let mut pruned = 0;
+        while pruned < 1024 {
+            let Some((at, queued)) = self.order.front() else {
+                break;
+            };
             if now.duration_since(*at) <= self.window {
                 break;
             }
@@ -70,6 +74,7 @@ impl RoutedSyns {
             if self.seen.get(&queued) == Some(&at) {
                 self.seen.remove(&queued);
             }
+            pruned += 1;
         }
     }
 
@@ -140,6 +145,27 @@ async fn run_packet_worker<T, F: Future<Output = std::io::Result<()>>>(
     }
 }
 
+pub(crate) enum Routed {
+    Queued,
+    Dropped,
+}
+
+pub(crate) fn route_lane<T>(
+    lane: &mpsc::Sender<T>,
+    item: T,
+) -> Result<Routed, mpsc::error::TrySendError<T>> {
+    use mpsc::error::TrySendError;
+    match lane.try_send(item) {
+        Ok(()) => Ok(Routed::Queued),
+        Err(TrySendError::Full(_)) => Ok(Routed::Dropped),
+        Err(e @ TrySendError::Closed(_)) => Err(e),
+    }
+}
+
+pub(crate) fn needs_lane(packet: &PacketInfo, pending: bool, recent: bool) -> bool {
+    !ethernet::tcp_is_pure_ack(packet) || pending || recent
+}
+
 pub async fn consume_raw_packets(
     client: Client,
     cache: Arc<Cache>,
@@ -154,6 +180,9 @@ pub async fn consume_raw_packets(
     info!("Starting to consume packets from topic {}", &subject);
 
     let concurrency = config.analyzer_concurrency.max(1);
+    // A lane keeps at most 65 permits: 64 queued and the one its worker holds.
+    // The global count still backpressures NATS when every lane stalls.
+    const LANE_CAPACITY: usize = 64;
     let packet_processor = Arc::new(PacketProcessor::new(
         cache.clone(),
         config,
@@ -170,7 +199,7 @@ pub async fn consume_raw_packets(
     let mut workers = Vec::with_capacity(concurrency);
     for _ in 0..concurrency {
         let (sender, receiver) =
-            mpsc::channel::<(PacketInfo, FlowKey, IpAddr, OwnedSemaphorePermit)>(concurrency);
+            mpsc::channel::<(PacketInfo, FlowKey, IpAddr, OwnedSemaphorePermit)>(LANE_CAPACITY);
         lanes.push(sender);
         let processor = packet_processor.clone();
         workers.push(task::spawn(async move {
@@ -246,10 +275,14 @@ pub async fn consume_raw_packets(
                 }
             };
             let key = FlowKey::new(&packet, agent_id.clone());
-            // Only a pending handshake needs a payload-less ACK.
+            // A payload-less ACK is admitted only for a pending handshake or
+            // a flow whose SYN was routed inside the grace window.
             if ethernet::tcp_is_pure_ack(&packet)
-                && !cache.streams.is_pending(&key)
-                && !routed_syns.is_recent(&key, Instant::now())
+                && !needs_lane(
+                    &packet,
+                    cache.streams.is_pending(&key),
+                    routed_syns.is_recent(&key, Instant::now()),
+                )
             {
                 continue;
             }
@@ -258,10 +291,21 @@ pub async fn consume_raw_packets(
             }
             let lane = hash_builder.hash_one(&key) as usize % lanes.len();
             let permit = semaphore.clone().acquire_owned().await?;
-            lanes[lane]
-                .send((packet, key, machine_ip, permit))
-                .await
-                .map_err(|_| anyhow::anyhow!("packet worker stopped"))?;
+            let overflow_key = key.clone();
+            match route_lane(&lanes[lane], (packet, key, machine_ip, permit)) {
+                Ok(Routed::Queued) => {}
+                Ok(Routed::Dropped) => {
+                    let dropped =
+                        metrics::TCP_LANE_OVERFLOW_DROPS.fetch_add(1, Ordering::Relaxed) + 1;
+                    metrics::rate_limited_log("lane-overflow", dropped, || {
+                        format!(
+                            "lane queue full, dropped packet for {}",
+                            overflow_key.describe()
+                        )
+                    });
+                }
+                Err(_) => return Err(anyhow::anyhow!("packet worker stopped")),
+            }
         }
     }
 
@@ -275,6 +319,82 @@ pub async fn consume_raw_packets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_lane_sheds_a_full_lane() {
+        let (tx, rx) = mpsc::channel(1);
+        assert!(matches!(route_lane(&tx, 1), Ok(Routed::Queued)));
+        assert!(matches!(route_lane(&tx, 2), Ok(Routed::Dropped)));
+        drop(rx);
+        assert!(route_lane(&tx, 3).is_err());
+    }
+
+    fn packet(flags: u8, payload: Vec<u8>) -> PacketInfo {
+        PacketInfo {
+            payload,
+            timestamp_seconds: 0,
+            timestamp_microseconds: 0,
+            src_ip: "192.0.2.1".parse().unwrap(),
+            src_port: 41000,
+            dst_ip: "192.0.2.2".parse().unwrap(),
+            dst_port: 80,
+            protocol: crate::ethernet::Protocol::TCP,
+            ip_version: crate::ethernet::IpVersion::IPv4,
+            stream_id: None,
+            tcp_flags: flags,
+            tcp_sequence: 0,
+            tcp_acknowledgement: 0,
+            ttl: 64,
+        }
+    }
+
+    #[test]
+    fn needs_lane_admits_a_pure_ack_only_for_a_pending_or_recent_flow() {
+        let ack = packet(0x10, Vec::new());
+        assert!(!needs_lane(&ack, false, false));
+        assert!(needs_lane(&ack, true, false));
+        assert!(needs_lane(&ack, false, true));
+
+        let data = packet(0x10, vec![1]);
+        for (pending, recent) in [(false, false), (true, false), (false, true)] {
+            assert!(needs_lane(&data, pending, recent));
+        }
+    }
+
+    #[test]
+    fn a_full_lane_sheds_while_another_lane_keeps_receiving() {
+        let (one, _one_rx) = mpsc::channel(2);
+        let (two, _two_rx) = mpsc::channel(2);
+        assert!(matches!(route_lane(&one, 1), Ok(Routed::Queued)));
+        assert!(matches!(route_lane(&one, 2), Ok(Routed::Queued)));
+        assert!(matches!(route_lane(&one, 3), Ok(Routed::Dropped)));
+        assert!(matches!(route_lane(&two, 4), Ok(Routed::Queued)));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_routing_gives_its_permit_back() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let (tx, _rx) = mpsc::channel::<(u8, Option<OwnedSemaphorePermit>)>(1);
+        assert!(matches!(route_lane(&tx, (0, None)), Ok(Routed::Queued)));
+        let permit = semaphore.clone().acquire_owned().await.unwrap();
+        assert!(matches!(
+            route_lane(&tx, (1, Some(permit))),
+            Ok(Routed::Dropped)
+        ));
+        assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[test]
+    fn mark_prunes_at_most_1024_expired_keys() {
+        let mut routed = RoutedSyns::new(Duration::from_secs(2));
+        let t0 = Instant::now();
+        for port in 42000..44000u16 {
+            routed.mark(&flow(port), t0);
+        }
+        assert_eq!(routed.len(), 2000);
+        routed.mark(&flow(44000), t0 + Duration::from_secs(3));
+        assert_eq!(routed.len(), 2001 - 1024);
+    }
 
     #[tokio::test]
     async fn worker_preserves_fifo_across_a_failed_item() {

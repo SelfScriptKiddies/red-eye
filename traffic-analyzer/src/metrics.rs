@@ -21,6 +21,8 @@ pub static TCP_HANDSHAKE_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 pub static TCP_PENDING_CAP_EVICTIONS: AtomicU64 = AtomicU64::new(0);
 /// SYNs folded into a young open generation instead of opening a new one.
 pub static TCP_GENERATION_FOLDS: AtomicU64 = AtomicU64::new(0);
+/// Packets dropped because their lane queue was full.
+pub static TCP_LANE_OVERFLOW_DROPS: AtomicU64 = AtomicU64::new(0);
 
 /// User-Agent aggregate counters (see user_agent.rs). Aggregates are
 /// degradable: every skipped update is counted, none may stall ingestion.
