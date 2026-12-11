@@ -37,92 +37,96 @@ pub static UA_AGGREGATE_LOSS: AtomicU64 = AtomicU64::new(0);
 pub static UA_OVERSIZED_VALUES: AtomicU64 = AtomicU64::new(0);
 pub static UA_CARDINALITY_OVERFLOW: AtomicU64 = AtomicU64::new(0);
 
-const COUNTERS: &[(&str, &str, &AtomicU64)] = &[
-    (
-        "red_eye_analyzer_unknown_service_drops_total",
-        "Packets dropped for an unknown service.",
-        &UNKNOWN_SERVICE_DROPS,
-    ),
-    (
-        "red_eye_analyzer_unknown_agent_drops_total",
-        "Packets dropped for an unknown agent.",
-        &UNKNOWN_AGENT_DROPS,
-    ),
-    (
-        "red_eye_analyzer_ambiguous_direction_drops_total",
-        "Packets dropped because their direction was ambiguous.",
-        &AMBIGUOUS_DIRECTION_DROPS,
-    ),
-    (
-        "red_eye_analyzer_favorite_rotations_total",
-        "Starred segment rotations at the byte limit.",
-        &FAVORITE_ROTATIONS,
-    ),
-    (
-        "red_eye_analyzer_favorite_rotation_failures_total",
-        "Failed starred segment rotations.",
-        &FAVORITE_ROTATION_FAILURES,
-    ),
-    (
-        "red_eye_analyzer_expression_eval_errors_total",
-        "Expression evaluation failures.",
-        &EXPRESSION_EVAL_ERRORS,
-    ),
-    (
-        "red_eye_analyzer_threshold_block_rejects_total",
-        "Threshold block writes rejected.",
-        &THRESHOLD_BLOCK_REJECTS,
-    ),
-    (
-        "red_eye_analyzer_ua_messages_aggregated_total",
-        "User-Agent messages folded into aggregates.",
-        &UA_MESSAGES_AGGREGATED,
-    ),
-    (
-        "red_eye_analyzer_ua_aggregate_rows_total",
-        "User-Agent aggregate rows written.",
-        &UA_AGGREGATE_ROWS,
-    ),
-    (
-        "red_eye_analyzer_ua_aggregate_loss_total",
-        "User-Agent aggregate updates skipped.",
-        &UA_AGGREGATE_LOSS,
-    ),
-    (
-        "red_eye_analyzer_ua_oversized_values_total",
-        "User-Agent values dropped for size.",
-        &UA_OVERSIZED_VALUES,
-    ),
-    (
-        "red_eye_analyzer_ua_cardinality_overflow_total",
-        "User-Agent aggregates dropped at the cardinality cap.",
-        &UA_CARDINALITY_OVERFLOW,
-    ),
-    (
-        "red_eye_analyzer_tcp_handshake_timeouts_total",
-        "Pending handshakes dropped after the TTL.",
-        &TCP_HANDSHAKE_TIMEOUTS,
-    ),
-    (
-        "red_eye_analyzer_tcp_pending_handshake_evictions_total",
-        "Pending handshakes evicted to stay under the cap.",
-        &TCP_PENDING_CAP_EVICTIONS,
-    ),
-    (
-        "red_eye_analyzer_tcp_generation_folds_total",
-        "SYNs folded into a young open generation.",
-        &TCP_GENERATION_FOLDS,
-    ),
-    (
-        "red_eye_analyzer_tcp_lane_overflow_drops_total",
-        "Packets dropped because their lane queue was full.",
-        &TCP_LANE_OVERFLOW_DROPS,
-    ),
-];
+/// Returned by value: a constant holding references to the counters does
+/// not compile, they are interior-mutable statics.
+fn counters() -> [(&'static str, &'static str, &'static AtomicU64); 16] {
+    [
+        (
+            "red_eye_analyzer_unknown_service_drops_total",
+            "Packets dropped for an unknown service.",
+            &UNKNOWN_SERVICE_DROPS,
+        ),
+        (
+            "red_eye_analyzer_unknown_agent_drops_total",
+            "Packets dropped for an unknown agent.",
+            &UNKNOWN_AGENT_DROPS,
+        ),
+        (
+            "red_eye_analyzer_ambiguous_direction_drops_total",
+            "Packets dropped because their direction was ambiguous.",
+            &AMBIGUOUS_DIRECTION_DROPS,
+        ),
+        (
+            "red_eye_analyzer_favorite_rotations_total",
+            "Starred segment rotations at the byte limit.",
+            &FAVORITE_ROTATIONS,
+        ),
+        (
+            "red_eye_analyzer_favorite_rotation_failures_total",
+            "Failed starred segment rotations.",
+            &FAVORITE_ROTATION_FAILURES,
+        ),
+        (
+            "red_eye_analyzer_expression_eval_errors_total",
+            "Expression evaluation failures.",
+            &EXPRESSION_EVAL_ERRORS,
+        ),
+        (
+            "red_eye_analyzer_threshold_block_rejects_total",
+            "Threshold block writes rejected.",
+            &THRESHOLD_BLOCK_REJECTS,
+        ),
+        (
+            "red_eye_analyzer_ua_messages_aggregated_total",
+            "User-Agent messages folded into aggregates.",
+            &UA_MESSAGES_AGGREGATED,
+        ),
+        (
+            "red_eye_analyzer_ua_aggregate_rows_total",
+            "User-Agent aggregate rows written.",
+            &UA_AGGREGATE_ROWS,
+        ),
+        (
+            "red_eye_analyzer_ua_aggregate_loss_total",
+            "User-Agent aggregate updates skipped.",
+            &UA_AGGREGATE_LOSS,
+        ),
+        (
+            "red_eye_analyzer_ua_oversized_values_total",
+            "User-Agent values dropped for size.",
+            &UA_OVERSIZED_VALUES,
+        ),
+        (
+            "red_eye_analyzer_ua_cardinality_overflow_total",
+            "User-Agent aggregates dropped at the cardinality cap.",
+            &UA_CARDINALITY_OVERFLOW,
+        ),
+        (
+            "red_eye_analyzer_tcp_handshake_timeouts_total",
+            "Pending handshakes dropped after the TTL.",
+            &TCP_HANDSHAKE_TIMEOUTS,
+        ),
+        (
+            "red_eye_analyzer_tcp_pending_handshake_evictions_total",
+            "Pending handshakes evicted to stay under the cap.",
+            &TCP_PENDING_CAP_EVICTIONS,
+        ),
+        (
+            "red_eye_analyzer_tcp_generation_folds_total",
+            "SYNs folded into a young open generation.",
+            &TCP_GENERATION_FOLDS,
+        ),
+        (
+            "red_eye_analyzer_tcp_lane_overflow_drops_total",
+            "Packets dropped because their lane queue was full.",
+            &TCP_LANE_OVERFLOW_DROPS,
+        ),
+    ]
+}
 
 pub fn render(pending: usize) -> String {
     let mut out = String::new();
-    for (name, help, counter) in COUNTERS {
+    for (name, help, counter) in counters() {
         out.push_str(&format!(
             "# HELP {name} {help}\n# TYPE {name} counter\n{name} {}\n",
             counter.load(Ordering::Relaxed)
@@ -267,7 +271,7 @@ mod tests {
     fn render_lists_every_counter_and_both_gauges() {
         let body = render(7);
 
-        for (name, _, _) in COUNTERS {
+        for (name, _, _) in counters() {
             assert!(body.contains(&format!("# TYPE {name} counter")));
             assert!(
                 body.lines()
