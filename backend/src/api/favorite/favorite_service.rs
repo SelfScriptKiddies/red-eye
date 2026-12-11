@@ -445,7 +445,8 @@ pub async fn migrate_legacy_favorites(pool: &PgPool) {
     let mut archived = 0i64;
     let mut incomplete = 0i64;
     // Bounded: a large legacy population converges over repeated startup
-    // ticks; a missing pass resumes on the next restart.
+    // ticks; a missing pass resumes on the next restart. Lock each batch
+    // by stream id, as the analyzer can update the same streams during startup.
     for _ in 0..100 {
         let r1 = sqlx::query(
             r#"
@@ -454,7 +455,7 @@ pub async fn migrate_legacy_favorites(pool: &PgPool) {
                 SELECT s2.id FROM stream s2
                 WHERE s2.favorite AND s2.retention_state = 'live'
                   AND EXISTS (SELECT 1 FROM packets p WHERE p.stream_id = s2.id)
-                LIMIT 500
+                ORDER BY s2.id LIMIT 500 FOR NO KEY UPDATE OF s2
             )
             "#,
         )
@@ -466,7 +467,7 @@ pub async fn migrate_legacy_favorites(pool: &PgPool) {
             WHERE s.id IN (
                 SELECT id FROM stream
                 WHERE favorite AND retention_state = 'live' AND active
-                LIMIT 500
+                ORDER BY id LIMIT 500 FOR NO KEY UPDATE
             )
             "#,
         )
@@ -479,7 +480,7 @@ pub async fn migrate_legacy_favorites(pool: &PgPool) {
                 SELECT id FROM stream
                 WHERE favorite AND retention_state = 'live' AND NOT active
                   AND NOT EXISTS (SELECT 1 FROM packets p WHERE p.stream_id = stream.id)
-                LIMIT 500
+                ORDER BY id LIMIT 500 FOR NO KEY UPDATE
             )
             "#,
         )
@@ -702,7 +703,8 @@ async fn archive_stream_batch(pool: &PgPool, stream_id: i64) -> Result<ArchiveSt
             Vec::new()
         } else {
             sqlx::query_as::<_, (i64, i64, serde_json::Value)>(
-                "SELECT id, hash, headers FROM header_set WHERE id = ANY($1)",
+                // Revive shared sets in the same hash order as the analyzer.
+                "SELECT id, hash, headers FROM header_set WHERE id = ANY($1) ORDER BY hash",
             )
             .bind(&header_ids)
             .fetch_all(&mut *tx)
@@ -811,7 +813,7 @@ async fn archive_stream_batch(pool: &PgPool, stream_id: i64) -> Result<ArchiveSt
             Vec::new()
         } else {
             sqlx::query_as::<_, (i64, i64, String)>(
-                "SELECT id, hash, decoded_json FROM grpc_body_set WHERE id = ANY($1)",
+                "SELECT id, hash, decoded_json FROM grpc_body_set WHERE id = ANY($1) ORDER BY hash",
             )
             .bind(&body_ids)
             .fetch_all(&mut *tx)
