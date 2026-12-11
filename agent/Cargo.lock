@@ -857,11 +857,12 @@ dependencies = [
 [[package]]
 name = "harpoon-core"
 version = "0.1.0"
-source = "git+https://github.com/SelfScriptKiddies/Harpoon.git?branch=fix%2Fcore-mitm-local-upstream#45dfb3c1f7673503390ebae2b93a461c4631962a"
+source = "git+https://github.com/SelfScriptKiddies/Harpoon.git?rev=b8dcfae6892103e94f91304c5722d63227749e1e#b8dcfae6892103e94f91304c5722d63227749e1e"
 dependencies = [
  "arc-swap",
  "bytes",
  "dashmap",
+ "futures-util",
  "h2",
  "http",
  "rcgen",
@@ -1904,7 +1905,7 @@ dependencies = [
 
 [[package]]
 name = "red-eye-agent"
-version = "0.3.14"
+version = "0.3.15"
 dependencies = [
  "anyhow",
  "async-nats",
