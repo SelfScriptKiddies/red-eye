@@ -474,7 +474,7 @@ pub async fn run() {
 
     let cache = Arc::new(cache::Cache::new(config.cache_stream_ttl_secs));
 
-    // Periodic eviction task for expired streams and unused locks
+    // Periodic eviction of expired stream mappings
     tokio::spawn({
         let cache = cache.clone();
         let interval_secs = config.cache_eviction_interval_secs;
@@ -486,7 +486,6 @@ pub async fn run() {
             loop {
                 cleanup_interval.tick().await;
                 let evicted = cache.streams.evict_expired();
-                cache.cleanup_unused_locks();
                 if evicted > 0 {
                     debug!(
                         "Cache eviction: removed {} expired streams, {} remaining",
