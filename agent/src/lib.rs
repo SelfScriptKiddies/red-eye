@@ -55,6 +55,10 @@ pub async fn run() {
     info!("Starting Red Eye Agent '{}' (boot {})", agent_id, boot_id);
     debug!("Config: {:?}", config);
 
+    // A predecessor killed with SIGKILL leaves its table behind: the
+    // redirect sends service traffic to a dead port until it is removed.
+    nftables::purge_stale_table();
+
     // Initialize TLS CA certificates
     let tls_certs = match tls_certs::ensure_ca_certs(Path::new(&config.data_dir)) {
         Ok(certs) => {
