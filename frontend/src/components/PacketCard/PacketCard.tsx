@@ -5,6 +5,7 @@ import { apiFetch } from '../../lib/api';
 import { useHttpMessages } from '../../lib/useHttpMessages';
 import { buildPacketsUrl } from '../../lib/streamsLink';
 import { packetInfo, PacketInfoRow } from './packetInfo';
+import { PacketInfo } from './PacketInfo';
 import './PacketCard.css';
 
 type ViewMode = 'text' | 'hex' | 'python' | 'http' | 'grpc';
@@ -691,14 +692,7 @@ export const PacketCard = memo(function PacketCard({ direction, id, packet_data,
             </div>
 
             {infoOpen && (
-                <div className="packet-info">
-                    {infoRows.map((row) => (
-                        <div key={row.label} className="packet-info-row">
-                            <span className="packet-info-label">{row.label}</span>
-                            <span className="packet-info-value">{row.value}</span>
-                        </div>
-                    ))}
-                </div>
+                <PacketInfo rows={infoRows} />
             )}
 
             {!isExpanded && (
