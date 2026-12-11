@@ -7,9 +7,9 @@ use crate::api::metrics;
 use crate::configuration::ApplicationConfig;
 use log::{error, info, warn};
 
-/// Fixed advisory-lock pair serializing star/unstar admissions so two
-/// concurrent stars cannot both pass the same capacity snapshot.
-const FAVORITE_LOCK_KEY: (i64, i64) = (1_908_874_337, 7);
+/// int4 advisory-lock pair (the two-key server function has no int8 form)
+/// serializing star/unstar so concurrent stars pass one capacity snapshot.
+const FAVORITE_LOCK_KEY: (i32, i32) = (1_908_874_337, 7);
 
 /// Settings keys (see database/init/07_settings.sql). Env values seed these
 /// rows at startup; workers re-read them so operator changes apply without
@@ -1213,5 +1213,123 @@ mod tests {
         let long = "x".repeat(1000);
         assert_eq!(truncate_error(&long).len(), 300);
         assert_eq!(truncate_error("short"), "short");
+    }
+
+    async fn scratch_pool() -> sqlx::PgPool {
+        let url = std::env::var("MCP_TEST_DATABASE_URL").expect("MCP_TEST_DATABASE_URL is not set");
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect to the scratch database")
+    }
+
+    // Other live tests of this crate count favorite rows, so a test owns
+    // its tagged rows and clears them before and after.
+    async fn clear_tagged_rows(pool: &sqlx::PgPool, tag: &str) {
+        let agent = format!("vulnbox-favorite-{tag}");
+        sqlx::query(
+            "DELETE FROM packets WHERE stream_id IN \
+             (SELECT id FROM stream WHERE agent_id = $1)",
+        )
+        .bind(&agent)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM stream WHERE agent_id = $1")
+            .bind(&agent)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    async fn seed_live_stream(pool: &sqlx::PgPool, tag: &str, starred: bool) -> i64 {
+        let agent = format!("vulnbox-favorite-{tag}");
+        clear_tagged_rows(pool, tag).await;
+        let service: i64 = sqlx::query_scalar(
+            "INSERT INTO service (name, port) VALUES ('favorite-svc', 18081)
+             ON CONFLICT (name, port, protocol) DO UPDATE SET name = EXCLUDED.name
+             RETURNING id",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let stream_id: i64 = sqlx::query_scalar(
+            "INSERT INTO stream (src_ip, src_port, dst_ip, dst_port, protocol, active, \
+                                  service_id, agent_id, favorite, favorite_revision, retention_state)
+             VALUES ('10.0.0.5', 40000, '10.0.0.1', 8080, 'TCP', true, $1, $2, $3, $4, $5)
+             RETURNING id",
+        )
+        .bind(service)
+        .bind(&agent)
+        .bind(starred)
+        .bind(i64::from(starred))
+        .bind(if starred { "archiving" } else { "live" })
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO packets (timestamp, timestamp_microseconds, direction, stream_id, packet_data)
+             SELECT extract(epoch FROM now())::bigint, 0, 'c2s', $1, decode('474554', 'hex')
+             FROM generate_series(1, 3)",
+        )
+        .bind(stream_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        stream_id
+    }
+
+    async fn stored_star_state(pool: &sqlx::PgPool, stream_id: i64) -> (bool, i64) {
+        sqlx::query_as("SELECT favorite, favorite_revision FROM stream WHERE id = $1")
+            .bind(stream_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres initialized from database/init (MCP_TEST_DATABASE_URL)"]
+    async fn star_takes_the_advisory_lock_on_a_live_database() {
+        let pool = scratch_pool().await;
+        let stream_id = seed_live_stream(&pool, "star", false).await;
+        let service = FavoriteService::new(pool.clone());
+        let limits = FavoriteLimits::builtins();
+
+        let started = service.star(stream_id, &limits).await;
+        let again = match &started {
+            Ok(StarOutcome::Started(_)) => Some(service.star(stream_id, &limits).await),
+            _ => None,
+        };
+        let stored = stored_star_state(&pool, stream_id).await;
+        clear_tagged_rows(&pool, "star").await;
+
+        let StarOutcome::Started(state) = started.expect("star takes the lock and commits") else {
+            panic!("a fresh star must start archiving");
+        };
+        assert!(state.favorite);
+        assert_eq!(state.favorite_revision, 1);
+        assert_eq!(state.retention_state, "archiving");
+        assert_eq!(stored, (true, 1));
+        assert!(
+            matches!(again, Some(Ok(StarOutcome::Unchanged(ref s))) if s.favorite_revision == 1),
+            "a second star must leave the revision alone"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres initialized from database/init (MCP_TEST_DATABASE_URL)"]
+    async fn unstar_takes_the_advisory_lock_on_a_live_database() {
+        let pool = scratch_pool().await;
+        let stream_id = seed_live_stream(&pool, "unstar", true).await;
+
+        let cleared = FavoriteService::new(pool.clone()).unstar(stream_id).await;
+        let stored = stored_star_state(&pool, stream_id).await;
+        clear_tagged_rows(&pool, "unstar").await;
+
+        let cleared = cleared.expect("unstar takes the lock and commits");
+        assert!(!cleared.favorite);
+        assert_eq!(cleared.favorite_revision, 2);
+        assert_eq!(stored, (false, 2));
     }
 }
