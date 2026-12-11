@@ -10,7 +10,7 @@ use actix_web::{HttpRequest, HttpResponse, Responder, get, post, web};
 use serde::Deserialize;
 use serde_json::json;
 
-use self::l7_dto::{HeaderMatchMode, HeaderSearchResult, HeaderSearchScope};
+use self::l7_dto::{HeaderMatchMode, HeaderSearchResult, HeaderSearchScope, HttpExcerptRow};
 use self::l7_service::L7Service;
 use self::user_agent_dto::UserAgentsQuery;
 use self::user_agent_service::{UaError, UserAgentService};
@@ -203,26 +203,37 @@ async fn http_search_answer(l7_service: &L7Service, q: HttpSearchQuery) -> HttpR
         )
         .await
     {
-        Ok((rows, hits)) => HttpResponse::Ok().json(json!({
-            "hits": hits,
-            "items": rows.iter().map(|r| {
-                let mut item = json!({
-                    "message_id": r.message_id, "stream_id": r.stream_id,
-                    "packet_id": r.packet_id, "timestamp": r.timestamp,
-                    "is_request": r.is_request, "method": r.method,
-                    "path": r.path, "status_code": r.status_code,
-                    "direction": r.direction,
-                });
-                if let Some(dir) = &r.direction
-                    && let Some(label) = crate::api::mcp::resources::direction_label(dir)
-                {
-                    item["direction_label"] = json!(label);
-                }
-                item
-            }).collect::<Vec<_>>(),
-            "truncated": hits > rows.len() as i64,
-            "took_ms": started.elapsed().as_millis() as i64,
-        })),
+        Ok((rows, hits)) => {
+            let ids: Vec<i64> = rows.iter().map(|r| r.message_id).collect();
+            let excerpts: std::collections::HashMap<i64, HttpExcerptRow> = l7_service
+                .http_excerpts(&ids)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|e| (e.id, e))
+                .collect();
+            HttpResponse::Ok().json(json!({
+                "hits": hits,
+                "items": rows.iter().map(|r| {
+                    let mut item = json!({
+                        "message_id": r.message_id, "stream_id": r.stream_id,
+                        "packet_id": r.packet_id, "timestamp": r.timestamp,
+                        "is_request": r.is_request, "method": r.method,
+                        "path": r.path, "status_code": r.status_code,
+                        "direction": r.direction,
+                    });
+                    item["excerpt"] = http_excerpt(excerpts.get(&r.message_id));
+                    if let Some(dir) = &r.direction
+                        && let Some(label) = crate::api::mcp::resources::direction_label(dir)
+                    {
+                        item["direction_label"] = json!(label);
+                    }
+                    item
+                }).collect::<Vec<_>>(),
+                "truncated": hits > rows.len() as i64,
+                "took_ms": started.elapsed().as_millis() as i64,
+            }))
+        }
         Err(e) => crate::api::sqlx_error_response(&e),
     }
 }
@@ -253,19 +264,92 @@ async fn grpc_search_answer(l7_service: &L7Service, q: GrpcSearchQuery) -> HttpR
         )
         .await
     {
-        Ok((rows, hits)) => HttpResponse::Ok().json(json!({
+        Ok((rows, hits)) => {
+            let ids: Vec<i64> = rows.iter().map(|r| r.message_id).collect();
+            let bodies: std::collections::HashMap<i64, Option<String>> = l7_service
+                .grpc_bodies(&ids)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            HttpResponse::Ok().json(json!({
             "hits": hits,
-            "items": rows.iter().map(|r| json!({
-                "message_id": r.message_id, "stream_id": r.stream_id,
-                "http_message_id": r.http_message_id, "timestamp": r.timestamp,
-                "is_request": r.is_request, "grpc_service": r.grpc_service,
-                "method": r.method,
-            })).collect::<Vec<_>>(),
+            "items": rows.iter().map(|r| {
+                let mut item = json!({
+                    "message_id": r.message_id, "stream_id": r.stream_id,
+                    "http_message_id": r.http_message_id, "timestamp": r.timestamp,
+                    "is_request": r.is_request, "grpc_service": r.grpc_service,
+                    "method": r.method,
+                });
+                item["body"] = json!(bodies.get(&r.message_id).cloned().flatten().unwrap_or_default());
+                item
+            }).collect::<Vec<_>>(),
             "truncated": hits > rows.len() as i64,
             "took_ms": started.elapsed().as_millis() as i64,
-        })),
+        }))
+        }
         Err(e) => crate::api::sqlx_error_response(&e),
     }
+}
+
+/// Upper bounds of an inline excerpt: what a first look needs, not the
+/// whole message.
+pub const EXCERPT_HEADER_CHARS: usize = 160;
+pub(crate) const EXCERPT_BODY_CHARS: usize = 240;
+const EXCERPT_HEADERS: [&str; 8] = [
+    "host",
+    "user-agent",
+    "authorization",
+    "cookie",
+    "content-type",
+    "content-length",
+    "server",
+    "location",
+];
+
+/// The headers worth a first look with every other header counted, and
+/// the body start.
+fn http_excerpt(row: Option<&HttpExcerptRow>) -> serde_json::Value {
+    let Some(row) = row else {
+        return json!({"note": "message no longer stored"});
+    };
+    let cut = |value: &str| -> String {
+        let mut text: String = value
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(EXCERPT_HEADER_CHARS)
+            .collect();
+        if text.len() < value.len() {
+            text.push_str("...");
+        }
+        text
+    };
+    let mut headers = serde_json::Map::new();
+    let mut other_headers = 0usize;
+    if let Some(map) = row.headers.as_ref().and_then(|h| h.as_object()) {
+        for (name, value) in map {
+            let shown = value
+                .as_str()
+                .map(cut)
+                .unwrap_or_else(|| cut(&value.to_string()));
+            let key = name.to_ascii_lowercase();
+            if EXCERPT_HEADERS.contains(&key.as_str()) {
+                headers.insert(key, json!(shown));
+            } else {
+                other_headers += 1;
+            }
+        }
+    }
+    json!({
+        "headers": headers,
+        "other_headers": other_headers,
+        "body": crate::api::mcp::resources::body_excerpt(
+            row.data.as_deref(),
+            row.body_offset,
+            row.body_length,
+            EXCERPT_BODY_CHARS as i64,
+        ),
+    })
 }
 
 async fn mcp_guard(pool: &sqlx::PgPool, req: &HttpRequest) -> Result<(), HttpResponse> {
@@ -725,7 +809,7 @@ mod tests {
         sqlx::query(
             r#"
             INSERT INTO packets (id, timestamp, timestamp_microseconds, direction, stream_id, packet_data)
-            VALUES ($1, $2, $2, 'dest', $3, 'HTTP/1.1 200 OK')
+            VALUES ($1, $2, $2, 'dest', $3, 'HTTP/1.1 200 OK\015\012\015\012{"flag":"bodyneedle"}')
             "#,
         )
         .bind(stream_id)
@@ -734,6 +818,12 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        // The body starts after the status line and the blank line.
+        sqlx::query("UPDATE http_message SET body_offset = 19, body_length = 21 WHERE id = $1")
+            .bind(fresh)
+            .execute(&pool)
+            .await
+            .unwrap();
 
         let app = test_app!(&pool);
         let cookie = login_cookie!(&app);
@@ -765,6 +855,16 @@ mod tests {
         assert_eq!(items[0]["message_id"], fresh);
         assert_eq!(items[0]["timestamp"], (now - 60) * 1000);
         assert_eq!(items[0]["path"], "/needle/fresh");
+        assert_eq!(
+            items[0]["excerpt"]["body"],
+            json!("{\"flag\":\"bodyneedle\"}"),
+            "the body start rides on the item: no call per hit"
+        );
+        assert_eq!(
+            items[0]["excerpt"]["other_headers"],
+            json!(1),
+            "a header outside the first-look set is counted"
+        );
 
         let resp = actix_web::test::call_service(
             &app,
@@ -970,6 +1070,11 @@ mod tests {
         assert_eq!(items[0]["message_id"], fresh);
         assert_eq!(items[0]["timestamp"], (now - 60) * 1000);
         assert_eq!(items[0]["grpc_service"], "l7.svc.Needler");
+        assert_eq!(
+            items[0]["body"],
+            json!(r#"{"needle_field": "needlevalue"}"#),
+            "the decoded body rides on the item: no call per hit"
+        );
 
         let resp = actix_web::test::call_service(
             &app,

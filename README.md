@@ -95,6 +95,9 @@ The script:
 4. Add filter patterns (regex/substr) for exploit detection
 5. Set special types: `flag` (farm submit), `alert` (notification), `block` (auto-drop)
 
+A filter of type `url` takes its patterns from a document the backend
+fetches (see "URL-sourced filters" below).
+
 ### 5. Enable Protection
 
 1. Go to **Agents** → select agent
@@ -140,6 +143,52 @@ serves each stream's bounded summary + messages from the service's backend
 connection. It never connects to the link itself, so external URLs are never
 fetchable. Unknown ids land in `failed_ids` instead of failing the call.
 Available to any authenticated token; audit records carry the url only.
+## URL-sourced filters
+
+A filter with `template_type: "url"` has no pattern of its own. It names an
+address (`source_url`), an interval in seconds (`source_interval_secs`,
+10 to 86400) and optional basic auth (`source_auth_user`,
+`source_auth_password`). The backend fetches the document every interval
+and installs its patterns as a new revision of the same filter id, in
+rows that carry the filter's name, direction, action and targets. The
+filter name is the tag: streams tagged by an older revision keep it and
+the frontend and the MCP show every revision under that one tag.
+
+The document contract:
+
+```json
+{"version": 12, "generated_at": "2026-12-04T20:55:14Z",
+ "patterns": [{"type": "substr", "value": "TEAM001_", "comment": "why"},
+              {"type": "regex", "value": "TEAM001_[A-Z0-9]{32}", "comment": ""}],
+ "action": "tag"}
+```
+
+Unknown fields are ignored. `version` must not go backwards. A pattern of
+another type, an empty one or a regex that does not compile is skipped; a
+document with no usable pattern is rejected. The action of the filter in
+Red Eye applies to every pattern row; `action` in the document is
+checked against the known values and otherwise unused.
+
+A new revision applies to packets that arrive after it. Nothing is
+re-analysed: the hits of a retired pattern stay in the database under the
+same tag. Pattern rows are rewritten or disabled, never deleted by a
+refresh, so a filter never holds more rows than its largest document.
+
+On a failed fetch or a rejected document the last good revision stays
+installed and the filter is `stale` until the next good fetch. The state
+is on the filter (`source.status`, `source.last_error`), in Settings and
+in the MCP `get_component_health` answer under `filter_sources`. The
+password is write-only: it is stored in the database, sent in the request
+and appears in no API answer and no log line. A password typed into the
+address is refused.
+
+The fields are set at creation and on every update through
+`POST`/`PUT /api/tag/names`, the Settings form and the MCP tools
+`create_filter` and `update_filter` (an omitted `source_auth_password`
+keeps the stored one, an empty string removes it). A stand CA that signs
+the portal is given to the backend as `FILTER_SOURCE_CA_FILE` (a PEM file
+mounted into the container).
+
 ## Features
 
 ### Traffic Capture
@@ -219,6 +268,7 @@ python3 test_grpc_service.py http://YOUR_IP:31337
 | `WEB_PASSWORD` | UI login password | — |
 | `CLEANUP_STREAM_AGE_MINUTES` | Delete streams older than | `60` |
 | `CLEANUP_INTERVAL_MINUTES` | Cleanup check interval | `15` |
+| `FILTER_SOURCE_CA_FILE` | PEM file of a private issuer that signs a filter document (URL-sourced filters) | empty (public issuers) |
 
 ### Agent
 | Variable | Description | Default |

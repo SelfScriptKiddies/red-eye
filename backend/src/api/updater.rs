@@ -288,7 +288,7 @@ pub async fn start_config_sync_scheduler(
         };
 
         // Получаем все теги (фильтры)
-        let tag_names = match tag_service.get_all_tag_names().await {
+        let tag_names = match tag_service.get_all_tag_rows().await {
             Ok(tags) => tags,
             Err(e) => {
                 error!("Failed to get tag names for config sync: {}", e);
@@ -423,6 +423,9 @@ mod tests {
             agent_targets_global: false,
             service_ids: vec![3, 9],
             agent_ids: vec!["agent-a".into(), "agent-b".into()],
+            source: None,
+            source_parent_id: None,
+            source_patterns: Vec::new(),
             threshold_count: Some(4),
             threshold_window_secs: Some(10),
             threshold_group_by: Some("remote_ip".into()),
@@ -488,6 +491,9 @@ mod tests {
             agent_targets_global: true,
             service_ids: vec![],
             agent_ids: vec![],
+            source: None,
+            source_parent_id: None,
+            source_patterns: Vec::new(),
             threshold_count: None,
             threshold_window_secs: None,
             threshold_group_by: None,

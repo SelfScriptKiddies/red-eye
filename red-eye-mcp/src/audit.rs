@@ -44,6 +44,27 @@ fn summarize_args(args: &serde_json::Value) -> String {
     parts.join(" ")
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Arguments are summarized to ids and flags: a source password must
+    /// never reach an audit line.
+    #[test]
+    fn summarize_args_never_carries_a_password() {
+        let args = serde_json::json!({
+            "filter_id": 9,
+            "source_url": "https://portal.example/feed",
+            "source_auth_user": "redeye",
+            "source_auth_password": "hunter2-secret",
+            "template": "flag{",
+            "expected_revision": 4,
+        });
+        let line = summarize_args(&args);
+        assert_eq!(line, "filter_id=9 expected_revision=4 dry_run=false");
+    }
+}
+
 pub fn mutation_attempt(auth: &AuthContext, tool: &str, args: &serde_json::Value) {
     log::info!(
         target: "mcp_audit",

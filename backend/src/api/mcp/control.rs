@@ -713,6 +713,30 @@ async fn set_proxy_protection(
     }
 }
 
+/// Source fields of a URL-sourced filter in a mutation body; the
+/// password is write-only.
+#[derive(Deserialize, utoipa::ToSchema, Clone, Default)]
+pub struct FilterSourceBody {
+    #[serde(default)]
+    pub source_url: Option<String>,
+    #[serde(default)]
+    pub source_interval_secs: Option<i32>,
+    #[serde(default)]
+    pub source_auth_user: Option<String>,
+    /// Absent keeps the stored password, an empty string removes it.
+    #[serde(default)]
+    pub source_auth_password: Option<String>,
+}
+
+impl FilterSourceBody {
+    fn is_set(&self) -> bool {
+        self.source_url.is_some()
+            || self.source_interval_secs.is_some()
+            || self.source_auth_user.is_some()
+            || self.source_auth_password.is_some()
+    }
+}
+
 fn valid_filter(
     name: &str,
     template: &str,
@@ -720,14 +744,15 @@ fn valid_filter(
     direction: &str,
     special_type: Option<&str>,
     expression_source: Option<&str>,
+    source: &FilterSourceBody,
 ) -> Result<(), HttpResponse> {
     let bad = |m: &str| HttpResponse::BadRequest().json(json!({"error": m}));
     if name.trim().is_empty() || name.chars().count() > 255 {
         return Err(bad("name must be 1-255 characters"));
     }
-    if !["regex", "substr", "bsubstr", "expression"].contains(&template_type) {
+    if !["regex", "substr", "bsubstr", "expression", "url"].contains(&template_type) {
         return Err(bad(
-            "template_type must be regex, substr, bsubstr or expression",
+            "template_type must be regex, substr, bsubstr, expression or url",
         ));
     }
     if template_type == "expression" {
@@ -746,12 +771,25 @@ fn valid_filter(
         if filter_dsl::compile(source).is_err() {
             return Err(bad("expression_source does not compile"));
         }
+    } else if template_type == "url" {
+        // The patterns come from the fetched document.
+        if !template.trim().is_empty() {
+            return Err(bad("template must be empty for url"));
+        }
+        if source.source_url.is_none() || source.source_interval_secs.is_none() {
+            return Err(bad(
+                "url filters require source_url and source_interval_secs",
+            ));
+        }
     } else {
         if template.trim().is_empty() || template.chars().count() > 255 {
             return Err(bad("template must be 1-255 characters"));
         }
         if expression_source.is_some() {
             return Err(bad("expression_source is only valid for expression"));
+        }
+        if source.is_set() {
+            return Err(bad("source fields are only valid for url"));
         }
     }
     if !["in", "out", "both"].contains(&direction) {
@@ -766,6 +804,7 @@ fn valid_filter(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tag_name_create(
     name: String,
     color: i16,
@@ -774,6 +813,7 @@ fn tag_name_create(
     direction: String,
     special_type: Option<String>,
     expression_source: Option<String>,
+    source: &FilterSourceBody,
 ) -> TagNameCreate {
     // Unified-model defaults mirror the legacy MCP behavior: the filter is
     // enabled and applies globally to every service and agent.
@@ -799,6 +839,10 @@ fn tag_name_create(
         threshold_cooldown_secs: None,
         threshold_block_secs: None,
         expires_at: None,
+        source_url: source.source_url.clone(),
+        source_interval_secs: source.source_interval_secs,
+        source_auth_user: source.source_auth_user.clone(),
+        source_auth_password: source.source_auth_password.clone(),
     }
 }
 
@@ -809,12 +853,16 @@ pub struct FilterBody {
     pub reason: String,
     pub name: String,
     pub color: i16,
+    /// regex | substr | bsubstr | expression | url (patterns come from
+    /// source_url; template stays empty).
     pub template_type: String,
     pub template: String,
     pub direction: String,
     pub special_type: Option<String>,
     #[serde(default)]
     pub expression_source: Option<String>,
+    #[serde(flatten)]
+    pub source: FilterSourceBody,
 }
 
 /// POST /api/mcp/control/filter (create_filter).
@@ -856,6 +904,7 @@ async fn create_filter(
         &body.direction,
         body.special_type.as_deref(),
         body.expression_source.as_deref(),
+        &body.source,
     ) {
         audit(
             "create_filter",
@@ -875,6 +924,7 @@ async fn create_filter(
         body.direction.clone(),
         body.special_type.clone(),
         body.expression_source.clone(),
+        &body.source,
     );
     match tag_service.create_tag_name(create).await {
         Ok(tag) => {
@@ -899,6 +949,17 @@ async fn create_filter(
                 "",
             );
             HttpResponse::Created().json(json!({"filter": tag}))
+        }
+        Err(crate::api::tag::tag_service::TagServiceError::Validation(e)) => {
+            audit(
+                "create_filter",
+                &session,
+                &body.name,
+                body.expected_revision,
+                "rejected",
+                "invalid",
+            );
+            HttpResponse::BadRequest().json(json!({"error": e.to_string()}))
         }
         Err(_) => {
             audit(
@@ -928,6 +989,8 @@ pub struct FilterUpdateBody {
     #[serde(default)]
     pub expression_source: Option<String>,
     pub enabled: Option<bool>,
+    #[serde(flatten)]
+    pub source: FilterSourceBody,
 }
 
 /// PUT /api/mcp/control/filter/{id} (update_filter, optional enabled).
@@ -972,6 +1035,7 @@ async fn update_filter(
         &body.direction,
         body.special_type.as_deref(),
         body.expression_source.as_deref(),
+        &body.source,
     ) {
         audit(
             "update_filter",
@@ -991,37 +1055,20 @@ async fn update_filter(
         body.direction.clone(),
         body.special_type.clone(),
         body.expression_source.clone(),
+        &body.source,
     );
-    match tag_service.update_tag_name(id, create).await {
-        Ok(tag) => {
-            if let Some(enabled) = body.enabled {
-                let _ = sqlx::query("UPDATE tag_name SET enabled = $2 WHERE id = $1")
-                    .bind(id)
-                    .bind(enabled)
-                    .execute(pool.get_ref())
-                    .await;
-            }
-            if matches!(
-                tag.special_type.as_deref(),
-                Some("block") | Some("block_conn")
-            ) {
-                crate::api::block_sync::sync_block_filters(
-                    pool.get_ref(),
-                    &tag_service,
-                    &control,
-                    &agent_service,
-                )
-                .await;
-            }
+    let stored = match tag_service.update_tag_name(id, create).await {
+        Ok(updated) => updated.tag,
+        Err(crate::api::tag::tag_service::TagServiceError::Validation(e)) => {
             audit(
                 "update_filter",
                 &session,
                 &target,
                 body.expected_revision,
-                "ok",
-                "",
+                "rejected",
+                "invalid",
             );
-            HttpResponse::Ok().json(json!({"filter": tag}))
+            return HttpResponse::BadRequest().json(json!({"error": e.to_string()}));
         }
         Err(_) => {
             audit(
@@ -1032,9 +1079,39 @@ async fn update_filter(
                 "rejected",
                 "missing",
             );
-            HttpResponse::NotFound().json(json!({"error": "filter not found"}))
+            return HttpResponse::NotFound().json(json!({"error": "filter not found"}));
         }
+    };
+    // enabled rides the same revision as the definition; the pattern rows
+    // of a URL-sourced filter follow their parent.
+    let tag = match body.enabled {
+        Some(enabled) => match tag_service.set_tag_name_enabled(id, enabled).await {
+            Ok(_) => tag_service.get_tag_name_by_id(id).await.unwrap_or(stored),
+            Err(_) => stored,
+        },
+        None => stored,
+    };
+    if matches!(
+        tag.special_type.as_deref(),
+        Some("block") | Some("block_conn")
+    ) {
+        crate::api::block_sync::sync_block_filters(
+            pool.get_ref(),
+            &tag_service,
+            &control,
+            &agent_service,
+        )
+        .await;
     }
+    audit(
+        "update_filter",
+        &session,
+        &target,
+        body.expected_revision,
+        "ok",
+        "",
+    );
+    HttpResponse::Ok().json(json!({"filter": tag}))
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -1215,6 +1292,7 @@ mod tests {
                 "both",
                 None,
                 Some("stream_packet_count > 100 && dst_port == 8080"),
+                &FilterSourceBody::default(),
             )
             .is_ok()
         );
@@ -1222,8 +1300,62 @@ mod tests {
 
     #[test]
     fn valid_filter_rejects_an_expression_without_source() {
-        assert!(valid_filter("no source", "", "expression", "both", None, None).is_err());
-        assert!(valid_filter("blank source", "", "expression", "both", None, Some("  ")).is_err());
+        assert!(
+            valid_filter(
+                "no source",
+                "",
+                "expression",
+                "both",
+                None,
+                None,
+                &FilterSourceBody::default()
+            )
+            .is_err()
+        );
+        assert!(
+            valid_filter(
+                "blank source",
+                "",
+                "expression",
+                "both",
+                None,
+                Some("  "),
+                &FilterSourceBody::default()
+            )
+            .is_err()
+        );
+    }
+
+    fn feed() -> FilterSourceBody {
+        FilterSourceBody {
+            source_url: Some("https://portal.example/api/v1/attack_data/red-eye-filter".into()),
+            source_interval_secs: Some(60),
+            source_auth_user: Some("redeye".into()),
+            source_auth_password: Some("secret".into()),
+        }
+    }
+
+    #[test]
+    fn valid_filter_takes_a_url_filter_only_with_its_source() {
+        let ok = valid_filter("attack data", "", "url", "both", None, None, &feed());
+        assert!(ok.is_ok(), "{ok:?}");
+
+        let bare = FilterSourceBody::default();
+        assert!(valid_filter("attack data", "", "url", "both", None, None, &bare).is_err());
+        assert!(
+            valid_filter(
+                "attack data",
+                "leftover",
+                "url",
+                "both",
+                None,
+                None,
+                &feed()
+            )
+            .is_err()
+        );
+        assert!(valid_filter("attack data", "", "substr", "both", None, None, &feed()).is_err());
+        assert!(valid_filter("attack data", "flag{", "substr", "both", None, None, &bare).is_ok());
     }
 }
 

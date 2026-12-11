@@ -158,6 +158,20 @@ export interface ThresholdForm {
     threshold_block_secs: number | null;
 }
 
+/** Address of a filter document: http or https, a host, and no
+ * user:password in it (the credential has its own write-only field). */
+export function validateSourceUrl(url: string): string | null {
+    const value = url.trim();
+    if (!value) return 'Укажите адрес документа (https://...)';
+    const match = /^(https?):\/\/([^/?#]*)/i.exec(value);
+    if (!match) return 'Адрес должен начинаться с http:// или https://';
+    if (/\s/.test(value) || !/^[\x21-\x7e]+$/.test(value)) return 'Адрес: только печатные символы без пробелов';
+    if (!match[2]) return 'В адресе нет узла';
+    if (match[2].includes('@')) return 'Логин и пароль указываются в отдельных полях, не в адресе';
+    if (value.length > 2048) return 'Адрес длиннее 2048 символов';
+    return null;
+}
+
 /** Thresholds are valid only for alert and block actions; tag and flag
  * reject them. Block requires a positive block duration. */
 export function thresholdAction(action: string): boolean {
@@ -179,6 +193,8 @@ export function validateFilterForm(form: {
     service_ids: number[];
     agent_targets_global: boolean;
     agent_ids: string[];
+    source_url?: string;
+    source_interval_secs?: number;
 } & ThresholdForm): string | null {
     if (!form.name.trim()) return 'Укажите название фильтра';
     if (!['in', 'out', 'both'].includes(form.direction)) return 'Неверное направление';
@@ -200,6 +216,13 @@ export function validateFilterForm(form: {
         case 'expression':
             if (!form.expression_source?.trim()) return 'Укажите выражение';
             break;
+        case 'url': {
+            const message = validateSourceUrl(form.source_url ?? '');
+            if (message) return message;
+            const interval = form.source_interval_secs ?? 0;
+            if (!(interval >= 10 && interval <= 86400)) return 'Интервал загрузки: от 10 до 86400 секунд';
+            break;
+        }
         default:
             if (!form.template.trim()) return 'Укажите шаблон';
             if (form.template.length > 255) return 'Шаблон длиннее 255 символов';

@@ -10,6 +10,7 @@ import {
     shellSingleQuote,
     validateFilterForm,
     thresholdAction,
+    validateSourceUrl,
 } from './filterSanity';
 
 describe('shellSingleQuote', () => {
@@ -201,5 +202,43 @@ describe('validateFilterForm', () => {
         expect(thresholdAction('block')).toBe(true);
         expect(thresholdAction('tag')).toBe(false);
         expect(thresholdAction('flag')).toBe(false);
+    });
+});
+
+describe('URL-sourced filter form', () => {
+    const form = {
+        name: 'attack data',
+        template_type: 'url',
+        template: '',
+        direction: 'both',
+        action: 'tag',
+        ip_network: null,
+        ip_endpoint: null,
+        expression_source: null,
+        service_targets_global: true,
+        service_ids: [],
+        agent_targets_global: true,
+        agent_ids: [],
+        threshold_count: null,
+        threshold_window_secs: null,
+        threshold_group_by: null,
+        threshold_cooldown_secs: null,
+        threshold_block_secs: null,
+        source_url: 'https://portal.example/api/v1/attack_data/red-eye-filter',
+        source_interval_secs: 60,
+    };
+
+    it('takes a document address and an interval, no template', () => {
+        expect(validateFilterForm(form)).toBeNull();
+        expect(validateFilterForm({ ...form, source_interval_secs: 9 })).toMatch(/Интервал/);
+        expect(validateFilterForm({ ...form, source_url: '' })).toMatch(/адрес документа/);
+    });
+
+    it('refuses credentials typed into the address', () => {
+        expect(validateSourceUrl('https://user:pw@portal.example/feed')).toMatch(/отдельных полях/);
+        expect(validateSourceUrl('ftp://portal.example/feed')).toMatch(/https/);
+        expect(validateSourceUrl('https://portal .example/feed')).toMatch(/печатные/);
+        expect(validateSourceUrl('https://')).toMatch(/нет узла/);
+        expect(validateSourceUrl('  http://10.0.0.1:8090/feed ')).toBeNull();
     });
 });

@@ -410,6 +410,10 @@ async fn toggle_ip_ban(
             threshold_cooldown_secs: None,
             threshold_block_secs: None,
             expires_at: None,
+            source_url: None,
+            source_interval_secs: None,
+            source_auth_user: None,
+            source_auth_password: None,
         };
         match tag_service.create_tag_name(request).await {
             Ok(created) => {

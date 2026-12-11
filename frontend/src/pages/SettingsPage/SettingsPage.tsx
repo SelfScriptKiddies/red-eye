@@ -270,6 +270,35 @@ interface Filter extends Threshold {
     agent_ids: string[];
     expires_at: string | null;
     revision: number;
+    source: FilterSourceState | null;
+    source_patterns: SourcePattern[];
+    source_url: string;
+    source_interval_secs: number;
+    source_auth_user: string;
+    source_auth_password: string;
+    source_clear_password: boolean;
+}
+
+interface FilterSourceState {
+    url: string;
+    interval_secs: number;
+    auth_user: string | null;
+    auth_password_set: boolean;
+    status: string;
+    version: number | null;
+    generated_at: string | null;
+    last_ok_at: string | null;
+    last_attempt_at: string | null;
+    last_error: string | null;
+    pattern_count: number;
+}
+
+interface SourcePattern {
+    id: number;
+    template_type: string;
+    template: string;
+    enabled: boolean;
+    revision: number;
 }
 
 interface ActiveBlock {
@@ -313,7 +342,20 @@ const emptyFilter = (): Filter => ({
     threshold_block_secs: null,
     expires_at: null,
     revision: 0,
+    source: null,
+    source_patterns: [],
+    source_url: '',
+    source_interval_secs: 60,
+    source_auth_user: '',
+    source_auth_password: '',
+    source_clear_password: false,
 });
+
+const SOURCE_STATUS_LABEL: Record<string, string> = {
+    ok: 'Актуален',
+    stale: 'Устарел',
+    pending: 'Ждёт загрузки',
+};
 
 export function SettingsPage() {
     const { navigate } = usePages();
@@ -443,6 +485,19 @@ export function SettingsPage() {
         fetchFilters();
         fetchSettings();
         fetchProtoFiles();
+    }, []);
+
+    // The refresh state of URL-sourced filters changes without the operator.
+    useEffect(() => {
+        const timer = setInterval(() => {
+            fetch(`${API_URL}/tag/names`)
+                .then((r) => (r.ok ? r.json() : null))
+                .then((data) => {
+                    if (data) setFilters(Object.values(data));
+                })
+                .catch(() => {});
+        }, 10_000);
+        return () => clearInterval(timer);
     }, []);
 
     // Services CRUD operations
@@ -741,7 +796,16 @@ export function SettingsPage() {
         // setSanitySample('');
         if (filter) {
             setEditingFilter(filter);
-            setFilterForm({ ...emptyFilter(), ...filter });
+            const state = filter.source;
+            setFilterForm({
+                ...emptyFilter(),
+                ...filter,
+                source_url: state?.url ?? '',
+                source_interval_secs: state?.interval_secs ?? 60,
+                source_auth_user: state?.auth_user ?? '',
+                source_auth_password: '',
+                source_clear_password: false,
+            });
             // Substring matchers prefill the sanity sample from the pattern.
             // TODO: commented as unimplemented, work on this later
             // if (filter.template_type === 'substr' || filter.template_type === 'bsubstr') {
@@ -786,6 +850,19 @@ export function SettingsPage() {
         threshold_cooldown_secs: form.threshold_cooldown_secs,
         threshold_block_secs: form.threshold_block_secs,
         expires_at: form.expires_at ? new Date(form.expires_at).toISOString() : null,
+        // The password is write-only: an empty field keeps the stored one.
+        source_url: form.template_type === 'url' ? form.source_url.trim() : null,
+        source_interval_secs: form.template_type === 'url' ? Number(form.source_interval_secs) : null,
+        source_auth_user:
+            form.template_type === 'url' && form.source_auth_user.trim()
+                ? form.source_auth_user.trim()
+                : null,
+        source_auth_password:
+            form.template_type !== 'url' || form.source_clear_password
+                ? form.source_clear_password
+                    ? ''
+                    : null
+                : form.source_auth_password || null,
     });
 
     const saveFilter = async () => {
@@ -969,12 +1046,14 @@ export function SettingsPage() {
                                             }}
                                         ></div>
                                     </div>
-                                    <p className="pattern-text">
+                                    <p className="pattern-text" title={filter.template_type === 'url' ? (filter.source?.url ?? '') : undefined}>
                                         {filter.template_type === 'ip_cidr'
                                             ? `${filter.ip_endpoint === 'dst' ? 'dst' : 'src'} ${filter.ip_network ?? ''}`
                                             : filter.template_type === 'expression'
                                                 ? (filter.expression_source ?? '')
-                                                : filter.template}
+                                                : filter.template_type === 'url'
+                                                    ? filter.source?.url
+                                                    : filter.template}
                                     </p>
                                     <div className="filter-info">
                                         <span className="info-badge">{filter.template_type}</span>
@@ -983,6 +1062,22 @@ export function SettingsPage() {
                                         </span>
                                         <span className="option-badge">{filter.action}</span>
                                         {!filter.enabled && <span className="option-badge">Выключен</span>}
+                                        {filter.source && (
+                                            <span
+                                                className={`option-badge source-status ${filter.source.status}`}
+                                                title={filter.source.last_error ?? ''}
+                                            >
+                                                {SOURCE_STATUS_LABEL[filter.source.status] ?? filter.source.status}
+                                                {filter.source.status !== 'pending' && `: версия ${filter.source.version ?? '-'}`}
+                                                {filter.source.last_ok_at && `, ${new Date(filter.source.last_ok_at).toLocaleTimeString()}`}
+                                            </span>
+                                        )}
+                                        {filter.source && (
+                                            <span className="info-badge" title={filter.source_patterns.map((p) => `${p.template_type} ${p.template}`).join('\n')}>
+                                                Паттернов: {filter.source.pattern_count}
+                                                {filter.source.status === 'stale' && ' (последняя удачная ревизия)'}
+                                            </span>
+                                        )}
                                         <span className="info-badge" title="Ревизия конфигурации">rev {filter.revision}</span>
                                         <span className="info-badge">
                                             {filter.service_targets_global
@@ -1457,6 +1552,7 @@ export function SettingsPage() {
                                     <option value="bsubstr">Binary Substring (HEX)</option>
                                     <option value="ip_cidr">IP / CIDR</option>
                                     <option value="expression">Expression</option>
+                                    <option value="url">URL (документ с паттернами)</option>
                                 </select>
                                 <select
                                     value={filterForm.action}
@@ -1511,6 +1607,55 @@ export function SettingsPage() {
                                     <div className="expression-doc">
                                         {'Поля: payload, src_ip, dst_ip, src_port, dst_port, local_ip, remote_ip, local_port, remote_port, protocol, direction (in - к сервису, out - от сервиса), service_id, agent_id, timestamp, stream_packet_count, ttl.\nФункции: ip_in_cidr(ip, "10.0.0.0/8"), regex_match(данные, "шаблон"); шаблон до 255 символов, выражение до 4096.\nПримеры: regex_match(payload, "flag{[0-9a-f]+}") - флаг в содержимом пакета; stream_packet_count > 100 && dst_port == 8080 - поток перевалил за сто пакетов на порт 8080.'}
                                     </div>
+                                </>
+                            )}
+                            {filterForm.template_type === 'url' && (
+                                <>
+                                    <input
+                                        type="text"
+                                        placeholder="https://portal.example/api/v1/attack_data/red-eye-filter"
+                                        value={filterForm.source_url}
+                                        onChange={(e) => setFilterForm({ ...filterForm, source_url: e.target.value })}
+                                    />
+                                    <input
+                                        type="number"
+                                        min={10}
+                                        max={86400}
+                                        title="Как часто забирать документ, секунд (от 10)"
+                                        value={filterForm.source_interval_secs}
+                                        onChange={(e) => setFilterForm({ ...filterForm, source_interval_secs: parseInt(e.target.value) || 0 })}
+                                    />
+                                    <div style={{ display: 'flex', gap: '8px' }}>
+                                        <input
+                                            type="text"
+                                            placeholder="Basic auth: пользователь (необязательно)"
+                                            autoComplete="off"
+                                            value={filterForm.source_auth_user}
+                                            onChange={(e) => setFilterForm({ ...filterForm, source_auth_user: e.target.value })}
+                                            style={{ flex: 1 }}
+                                        />
+                                        <input
+                                            type="password"
+                                            placeholder={filterForm.source?.auth_password_set ? 'Пароль сохранён' : 'Basic auth: пароль'}
+                                            autoComplete="new-password"
+                                            value={filterForm.source_auth_password}
+                                            onChange={(e) => setFilterForm({ ...filterForm, source_auth_password: e.target.value })}
+                                            style={{ flex: 1 }}
+                                        />
+                                    </div>
+                                    {filterForm.source?.auth_password_set && (
+                                        <label className="checkbox-label">
+                                            <input
+                                                type="checkbox"
+                                                checked={filterForm.source_clear_password}
+                                                onChange={(e) => setFilterForm({ ...filterForm, source_clear_password: e.target.checked })}
+                                            />
+                                            Удалить сохранённый пароль
+                                        </label>
+                                    )}
+                                    <p className="text-muted" style={{ fontSize: '11px', margin: '2px 0' }}>
+                                        Паттерны берутся из документа (version, generated_at, patterns[{`{type, value, comment}`}], action) и ставятся новой ревизией этого же фильтра: метка не меняется. При ошибке загрузки остаётся последняя удачная ревизия. Пароль не отображается и не попадает в логи.
+                                    </p>
                                 </>
                             )}
                             <div style={{ display: 'flex', gap: '8px' }}>

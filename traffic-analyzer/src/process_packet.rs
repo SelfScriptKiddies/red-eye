@@ -86,6 +86,28 @@ where
     ServiceMatch::Unknown
 }
 
+/// ConfigSync carries every service, so protocol and port alone cannot
+/// tell same-port services apart: only the agent's own services are candidates.
+fn resolve_service_for_agent(
+    cache: &Cache,
+    packet: &PacketInfo,
+    context: &PacketContext,
+) -> ServiceMatch {
+    let agent_services = cache.agent_service_ids(&context.agent_id);
+    let services = cache.services.read().unwrap();
+    resolve_service_match(
+        services
+            .iter()
+            .filter(|(id, _)| match agent_services.as_deref() {
+                Some(ids) => ids.contains(id),
+                None => true,
+            })
+            .map(|(id, s)| (*id, s)),
+        packet,
+        context.machine_ip,
+    )
+}
+
 #[derive(Debug)]
 pub struct PacketEvent {
     pub packet_id: i64,
@@ -129,12 +151,7 @@ impl PacketProcessor {
         packet: &PacketInfo,
         context: &PacketContext,
     ) -> ServiceMatch {
-        let services = self.cache.services.read().unwrap();
-        resolve_service_match(
-            services.iter().map(|(id, s)| (*id, s)),
-            packet,
-            context.machine_ip,
-        )
+        resolve_service_for_agent(&self.cache, packet, context)
     }
 
     /// Direction-normalized 4-tuple: src is always the local machine's side,
@@ -854,6 +871,38 @@ mod tests {
         ]
     }
 
+    fn context(agent_id: &str, machine_ip: &str) -> PacketContext {
+        PacketContext {
+            agent_id: agent_id.to_string(),
+            machine_ip: machine_ip.parse().unwrap(),
+        }
+    }
+
+    fn bind(cache: &Cache, agent_id: &str, machine_ip: &str, ids: &[usize], revision: u64) {
+        cache.apply_agent_state(
+            agent_id,
+            Some(machine_ip.parse().unwrap()),
+            Some(ids.iter().copied().collect()),
+            revision,
+        );
+    }
+
+    /// Services 1 and 2 share TCP 8080; agents A and B each hold one of them.
+    fn shared_port_setup() -> Cache {
+        let cache = Cache::new(60);
+        for id in [1usize, 2] {
+            let (_, service) = service(id, 8080, TransportProto::Tcp);
+            cache.services.write().unwrap().insert(id, service);
+        }
+        bind(&cache, "A", "10.0.0.1", &[1], 1);
+        bind(&cache, "B", "10.0.0.2", &[2], 1);
+        cache
+    }
+
+    fn to_machine(dst: &str, port: u16) -> PacketInfo {
+        packet("10.0.0.9", 40000, dst, port, Protocol::TCP)
+    }
+
     #[test]
     fn tcp_and_udp_coexist_on_the_same_port() {
         let services = vec![
@@ -957,6 +1006,93 @@ mod tests {
     }
 
     #[test]
+    fn packet_matches_only_the_services_of_its_agent() {
+        let cache = shared_port_setup();
+        let to_a = to_machine("10.0.0.1", 8080);
+        let to_b = to_machine("10.0.0.2", 8080);
+        assert_eq!(
+            resolve_service_for_agent(&cache, &to_a, &context("A", "10.0.0.1")),
+            ServiceMatch::Found(1, Direction::Inbound)
+        );
+        assert_eq!(
+            resolve_service_for_agent(&cache, &to_b, &context("B", "10.0.0.2")),
+            ServiceMatch::Found(2, Direction::Inbound)
+        );
+
+        // Direction still comes from the agent's machine IP.
+        let from_b = packet("10.0.0.2", 8080, "10.0.0.9", 40000, Protocol::TCP);
+        assert_eq!(
+            resolve_service_for_agent(&cache, &from_b, &context("B", "10.0.0.2")),
+            ServiceMatch::Found(2, Direction::Outbound)
+        );
+    }
+
+    #[test]
+    fn service_of_another_agent_never_matches() {
+        let cache = shared_port_setup();
+        let (_, foreign) = service(3, 80, TransportProto::Tcp);
+        cache.services.write().unwrap().insert(3, foreign);
+        let to_a_on_80 = to_machine("10.0.0.1", 80);
+
+        assert_eq!(
+            resolve_service_for_agent(&cache, &to_a_on_80, &context("A", "10.0.0.1")),
+            ServiceMatch::Unknown
+        );
+        // Without a known set the service is still in scope.
+        assert_eq!(
+            resolve_service_for_agent(&cache, &to_a_on_80, &context("ghost", "10.0.0.1")),
+            ServiceMatch::Found(3, Direction::Inbound)
+        );
+    }
+
+    #[test]
+    fn agent_without_a_snapshot_matches_every_service_in_id_order() {
+        let cache = shared_port_setup();
+        let to_a = to_machine("10.0.0.1", 8080);
+        assert_eq!(
+            resolve_service_for_agent(&cache, &to_a, &context("ghost", "10.0.0.1")),
+            ServiceMatch::Found(1, Direction::Inbound)
+        );
+    }
+
+    #[test]
+    fn newer_snapshot_moves_the_agent_to_its_new_services() {
+        let cache = shared_port_setup();
+        let to_a = to_machine("10.0.0.1", 8080);
+        assert_eq!(
+            resolve_service_for_agent(&cache, &to_a, &context("A", "10.0.0.1")),
+            ServiceMatch::Found(1, Direction::Inbound)
+        );
+
+        bind(&cache, "A", "10.0.0.1", &[2], 2);
+        assert_eq!(
+            resolve_service_for_agent(&cache, &to_a, &context("A", "10.0.0.1")),
+            ServiceMatch::Found(2, Direction::Inbound)
+        );
+
+        // A stale snapshot must not move the agent back.
+        bind(&cache, "A", "10.0.0.1", &[1], 1);
+        assert_eq!(
+            resolve_service_for_agent(&cache, &to_a, &context("A", "10.0.0.1")),
+            ServiceMatch::Found(2, Direction::Inbound)
+        );
+    }
+
+    #[test]
+    fn agent_bound_to_no_service_matches_no_service() {
+        let cache = shared_port_setup();
+        bind(&cache, "A", "10.0.0.1", &[], 2);
+        assert_eq!(
+            resolve_service_for_agent(
+                &cache,
+                &to_machine("10.0.0.1", 8080),
+                &context("A", "10.0.0.1")
+            ),
+            ServiceMatch::Unknown
+        );
+    }
+
+    #[test]
     fn normalized_tuple_puts_local_machine_on_src_side_for_both_directions() {
         use std::net::Ipv4Addr;
 
@@ -1009,31 +1145,6 @@ mod tests {
             PacketProcessor::tuple_key(&response_packet, &Direction::Outbound),
             PacketProcessor::tuple_key(&request_packet, &Direction::Inbound),
         );
-    }
-
-    #[test]
-    fn agent_registry_rejects_stale_snapshots() {
-        let cache = Cache::new(60);
-        cache.set_agent_network("a1", "10.0.0.5".parse().unwrap(), 5);
-        assert_eq!(
-            cache.agent_machine_ip("a1"),
-            Some("10.0.0.5".parse().unwrap())
-        );
-
-        // Stale revision must not roll back a newer value.
-        cache.set_agent_network("a1", "10.9.9.9".parse().unwrap(), 4);
-        assert_eq!(
-            cache.agent_machine_ip("a1"),
-            Some("10.0.0.5".parse().unwrap())
-        );
-
-        // Newer revision applies; unknown agents resolve to None.
-        cache.set_agent_network("a1", "10.0.0.7".parse().unwrap(), 6);
-        assert_eq!(
-            cache.agent_machine_ip("a1"),
-            Some("10.0.0.7".parse().unwrap())
-        );
-        assert_eq!(cache.agent_machine_ip("ghost"), None);
     }
 
     #[test]

@@ -29,7 +29,7 @@ const VERDICT_LABELS: Record<string, string> = {
 // The stream deep link is the only cross-page contract PacketsPage
 // supports today; the packet/message id stays in the label text.
 function evidenceHref(result: SocResult): string {
-    return `/packets?stream=${result.stream_id}`;
+    return `/packets?streams=${result.stream_id}`;
 }
 
 export function SocTriagePanel({ streamId }: { streamId: number }) {
