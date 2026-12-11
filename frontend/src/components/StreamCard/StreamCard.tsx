@@ -24,6 +24,9 @@ export const StreamCard = memo(function StreamCard({ streamObj, selected, onStre
     const badge = retentionBadge(isFavorite, streamObj.retention_state, streamObj.archive_error);
     const segmentIndex = Number(streamObj.segment_index ?? 1);
     const continuationOf = streamObj.continuation_of ?? null;
+    const serviceName = typeof streamObj.service_name === 'string' && streamObj.service_name.trim().length > 0
+        ? streamObj.service_name
+        : null;
     const clickHandler = (event) => {
         let e = event.target;
         while(!e.dataset.streamid)
@@ -152,13 +155,18 @@ export const StreamCard = memo(function StreamCard({ streamObj, selected, onStre
                 </p>
             </div>
             <div className="info-block column">
-                {streamObj.dst_ip && (
+                {(serviceName || streamObj.dst_ip) && (
                     <span className="stream-ip-group">
-                        <span className="stream-ip" onClick={(e) => { e.stopPropagation(); onIpFilter?.(streamObj.dst_ip); }}
-                            title={`Фильтр по IP`}>
-                            {streamObj.dst_ip}
-                        </span>
-                        {onIpBan && (
+                        {serviceName && (
+                            <span className="stream-service" title={`Сервис: ${serviceName}`}>{serviceName}</span>
+                        )}
+                        {streamObj.dst_ip && (
+                            <span className="stream-ip" onClick={(e) => { e.stopPropagation(); onIpFilter?.(streamObj.dst_ip); }}
+                                title={`Фильтр по IP`}>
+                                {streamObj.dst_ip}
+                            </span>
+                        )}
+                        {onIpBan && streamObj.dst_ip && (
                             <button className="ip-ban-btn" onClick={(e) => { e.stopPropagation(); onIpBan(streamObj.dst_ip); }}
                                 title={`Забанить ${streamObj.dst_ip}`}>✕</button>
                         )}

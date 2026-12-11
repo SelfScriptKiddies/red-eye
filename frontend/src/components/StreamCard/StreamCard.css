@@ -139,6 +139,23 @@
     min-width: 0;
 }
 
+/* Service name chip: shrinks before the IP so the fixed row keeps one line. */
+.stream-service {
+    font-size: 0.72rem;
+    line-height: 1.4;
+    padding: 0 6px;
+    border: 1px solid var(--re-border);
+    border-radius: 4px;
+    color: var(--re-text-secondary);
+    background: var(--re-accent-soft);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    max-width: 100%;
+    flex: 0 10 auto;
+}
+
 .ip-ban-btn {
     background: none !important;
     border: none !important;
