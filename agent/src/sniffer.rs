@@ -124,7 +124,7 @@ struct PreparedCapture {
 pub struct SnifferEngine {
     active: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
-    nats: NatsClient,
+    nats: Option<NatsClient>,
     /// Interface the current capture is bound to.
     interface: String,
     ports: PortsCache,
@@ -151,11 +151,27 @@ impl SnifferEngine {
         Self {
             active: Arc::new(AtomicBool::new(false)),
             handle: None,
-            nats,
+            nats: Some(nats),
             interface,
             ports: ports_cache,
             excluded_ports,
             ports_generation,
+            restart_rx,
+            health,
+        }
+    }
+
+    #[cfg(test)]
+    fn new_for_test(health: SharedSnifferHealth) -> Self {
+        let (_restart_tx, restart_rx) = tokio::sync::watch::channel(());
+        Self {
+            active: Arc::new(AtomicBool::new(false)),
+            handle: None,
+            nats: None,
+            interface: "test0".into(),
+            ports: Arc::new(RwLock::new(HashSet::new())),
+            excluded_ports: Arc::new(RwLock::new(HashSet::new())),
+            ports_generation: Arc::new(AtomicU64::new(0)),
             restart_rx,
             health,
         }
@@ -356,6 +372,11 @@ impl SnifferEngine {
                     }
                 }
             }
+            // A thread that stopped on its own must not look alive, or the
+            // next port-set update refreshes it in place instead of starting.
+            // Health first: a restart may already have set it for a new thread.
+            health.set_active(false);
+            active.store(false, Ordering::SeqCst);
             info!("Capture thread stopped");
             drop(tx);
         }));
@@ -365,7 +386,9 @@ impl SnifferEngine {
             // per-batch protobuf encode + publish); recv() stays async so the
             // runtime is never starved on single-vCPU hosts.
             while let Some(packet) = packet_rx.recv().await {
-                nats.send_packet(packet);
+                if let Some(nats) = &nats {
+                    nats.send_packet(packet);
+                }
             }
             trace!("NATS sender task finished");
         });
@@ -975,6 +998,86 @@ mod tests {
             "full queue drops instead of blocking"
         );
         assert_eq!(rx.try_recv().unwrap(), (1, 0, vec![1]));
+    }
+
+    struct FailingReceiver {
+        released: Arc<AtomicBool>,
+    }
+
+    impl pnet::datalink::DataLinkReceiver for FailingReceiver {
+        fn next(&mut self) -> std::io::Result<&[u8]> {
+            while !self.released.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(std::io::Error::other("capture failed"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_capture_thread_that_stops_by_itself_reports_stopped() {
+        let health: SharedSnifferHealth = SharedSnifferHealth::default();
+        let mut engine = SnifferEngine::new_for_test(Arc::clone(&health));
+        let released = Arc::new(AtomicBool::new(false));
+        let prepared = PreparedCapture {
+            interface: "test0".into(),
+            rx: Box::new(FailingReceiver {
+                released: Arc::clone(&released),
+            }),
+        };
+        engine.start_prepared(prepared).unwrap();
+        assert!(engine.is_running());
+        assert!(health.active());
+
+        released.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while engine.is_running() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the capture thread must clear the running flag by itself"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!health.active());
+    }
+
+    struct TimeoutReceiver;
+
+    impl pnet::datalink::DataLinkReceiver for TimeoutReceiver {
+        fn next(&mut self) -> std::io::Result<&[u8]> {
+            thread::sleep(Duration::from_millis(5));
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "no frame",
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_joins_a_live_thread_and_the_engine_starts_again() {
+        let health: SharedSnifferHealth = SharedSnifferHealth::default();
+        let mut engine = SnifferEngine::new_for_test(Arc::clone(&health));
+        engine
+            .start_prepared(PreparedCapture {
+                interface: "test0".into(),
+                rx: Box::new(TimeoutReceiver),
+            })
+            .unwrap();
+        assert!(engine.is_running());
+        assert_eq!(engine.stop(), Some(()));
+        assert!(!engine.is_running());
+        assert!(!health.active());
+
+        engine
+            .start_prepared(PreparedCapture {
+                interface: "test0".into(),
+                rx: Box::new(TimeoutReceiver),
+            })
+            .unwrap();
+        assert!(engine.is_running());
+        assert!(health.active());
+        assert_eq!(engine.stop(), Some(()));
+        assert!(!engine.is_running());
+        assert!(!health.active());
     }
 
     #[test]
