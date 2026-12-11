@@ -120,17 +120,25 @@ impl DB {
         &self.pgpool
     }
 
-    /// Detect the packets.ttl column once. False on any database without
-    /// the column.
-    pub async fn detect_ttl_column(&mut self) -> Result<(), Error> {
-        let exists: bool = sqlx::query_scalar(
+    /// A failed probe answers false after a warn, so the intake keeps its
+    /// 6-field writes and never stops waiting for a migration.
+    async fn ttl_column_present(pool: &PgPool) -> bool {
+        let exists: Result<bool, Error> = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'packets' AND column_name = 'ttl')",
         )
-        .fetch_one(&self.pgpool)
-        .await?;
-        self.ttl_column = exists;
-        info!("packets.ttl column present: {}", exists);
-        Ok(())
+        .fetch_one(pool)
+        .await;
+        match exists {
+            Ok(present) => present,
+            Err(e) => {
+                warn!("packets.ttl column probe failed, treating as absent: {}", e);
+                false
+            }
+        }
+    }
+
+    pub fn ttl_column(&self) -> bool {
+        self.ttl_column
     }
 
     /// Initialize database connection pool
@@ -149,9 +157,10 @@ impl DB {
             .await?;
 
         info!("Database connection pool successfully initialized");
+        let ttl_column = Self::ttl_column_present(&pool).await;
         Ok(Self {
             pgpool: pool,
-            ttl_column: false,
+            ttl_column,
         })
     }
 
@@ -167,9 +176,10 @@ impl DB {
                 config.db_schema
             ))
             .await?;
+        let ttl_column = Self::ttl_column_present(&pool).await;
         Ok(Self {
             pgpool: pool,
-            ttl_column: false,
+            ttl_column,
         })
     }
 
@@ -1514,6 +1524,23 @@ mod tests {
         assert_eq!(ttl, 64i16.to_be_bytes().to_vec());
         assert_eq!(next_i16(&mut p), -1, "trailer");
         assert_eq!(p, body.len(), "no trailing bytes");
+    }
+
+    /// A pool that cannot connect must answer false, not stop the intake.
+    #[tokio::test]
+    async fn ttl_probe_answers_false_without_a_database() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(500))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        assert!(!DB::ttl_column_present(&pool).await);
+    }
+
+    /// A handle built without a probe starts in the safe 6-field mode.
+    #[tokio::test]
+    async fn new_db_reports_ttl_column_absent() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+        assert!(!DB::new(pool).ttl_column());
     }
 
     #[test]
