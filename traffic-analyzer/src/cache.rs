@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use tokio::sync::Mutex;
 pub mod services;
 pub mod streams;
 pub use services::ServicesCache;
@@ -26,16 +25,10 @@ pub struct Cache {
     /// Id-ordered so "first match" is the lowest id, not map order.
     pub services: Arc<RwLock<BTreeMap<usize, dto::Service>>>,
     pub streams: Arc<StreamsCache>,
-    pub stream_locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
     pub proto_schemas: Arc<RwLock<HashMap<usize, ProtoSchema>>>,
     /// Registry entries by agent_id (warm from agent_config, updated by
     /// AgentConfigSnapshot updates).
     pub agent_registry: Arc<RwLock<HashMap<String, AgentRegistryEntry>>>,
-    /// TCP lifecycle: tuple keys where a plain SYN opened a connection that
-    /// has not carried data yet — a repeated plain SYN is a retransmission
-    /// and must reuse the stream, not fork a new one. Cleared by the first
-    /// payload-bearing packet on the tuple or by FIN/RST.
-    syn_pending: Arc<DashMap<String, ()>>,
     /// TCP lifecycle: stream ids seen closing (FIN/RST) or retired by a new
     /// SYN on the same tuple, waiting for the batch flusher to run the
     /// deferred `UPDATE stream SET active = false`.
@@ -50,10 +43,8 @@ impl Cache {
         Cache {
             services: Arc::new(RwLock::new(BTreeMap::new())),
             streams: Arc::new(StreamsCache::new(stream_ttl_secs)),
-            stream_locks: Arc::new(DashMap::new()),
             proto_schemas: Arc::new(RwLock::new(HashMap::new())),
             agent_registry: Arc::new(RwLock::new(HashMap::new())),
-            syn_pending: Arc::new(DashMap::new()),
             closed_streams: Arc::new(DashMap::new()),
             stream_packet_counts: Arc::new(DashMap::new()),
         }
@@ -109,18 +100,6 @@ impl Cache {
         self.agent_registry.read().unwrap().len()
     }
 
-    pub fn mark_syn_pending(&self, key: &str) {
-        self.syn_pending.insert(key.to_string(), ());
-    }
-
-    pub fn clear_syn_pending(&self, key: &str) {
-        self.syn_pending.remove(key);
-    }
-
-    pub fn syn_pending(&self, key: &str) -> bool {
-        self.syn_pending.contains_key(key)
-    }
-
     /// Queue a stream id for the deferred active=false flush. Idempotent;
     /// drained by the batch flusher (re-queued there on UPDATE failure so
     /// the next batch retries).
@@ -157,27 +136,14 @@ impl Cache {
         counter.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    pub fn has_stream_packets(&self, stream_id: usize) -> bool {
+        self.stream_packet_counts.contains_key(&stream_id)
+    }
+
     /// Drop a stream's counter with the stream's cache entry (a retired
     /// tuple never accumulates packets again).
     pub fn clear_stream_packets(&self, stream_id: usize) {
         self.stream_packet_counts.remove(&stream_id);
-    }
-
-    pub fn cleanup_unused_locks(&self) {
-        let keys_to_remove: Vec<String> = self
-            .stream_locks
-            .iter()
-            .filter_map(|entry| {
-                if !self.streams.contains_key(entry.key()) {
-                    Some(entry.key().clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for key in keys_to_remove {
-            self.stream_locks.remove(&key);
-        }
     }
 }
 

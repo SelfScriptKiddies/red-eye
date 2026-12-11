@@ -1,4 +1,5 @@
 use crate::batch_flusher::StreamTagUpsert;
+use crate::cache::streams::{CachedStream, PendingSyn, SynLookup};
 use crate::configuration::ApplicationConfig;
 use crate::ethernet::{IpVersion, PacketInfo, Protocol};
 use crate::process_packet::Direction;
@@ -172,43 +173,144 @@ impl DB {
         })
     }
 
-    /// Get stream id from database
     pub async fn get_stream_id(
         &self,
         src_ip: &str,
         src_port: u16,
         dst_ip: &str,
         dst_port: u16,
+        protocol: &Protocol,
+        agent_id: &str,
     ) -> Option<usize> {
-        let src_ip_addr: IpAddr = src_ip.parse().unwrap();
-        let dst_ip_addr: IpAddr = dst_ip.parse().unwrap();
-
-        // Try to find stream where source and destination match exactly.
-        // ORDER BY id DESC: with the SYN lifecycle a tuple can briefly have
-        // several active rows (the deferred active=false flush lags the new
-        // connection's SYN) — the newest row is the live connection.
-        let row = sqlx::query(
-            "SELECT id FROM stream
-             WHERE (src_ip = $1 AND src_port = $2 AND dst_ip = $3 AND dst_port = $4)
-             AND active = true
-             ORDER BY id DESC
-             LIMIT 1",
-        )
-        .bind(src_ip_addr)
-        .bind(src_port as i32)
-        .bind(dst_ip_addr)
-        .bind(dst_port as i32)
-        .fetch_optional(&self.pgpool)
-        .await;
-
-        match row {
-            Ok(Some(row)) => Some(row.get::<i64, _>("id") as usize),
-            Ok(None) => None,
+        match self
+            .get_active_stream(src_ip, src_port, dst_ip, dst_port, protocol, agent_id)
+            .await
+        {
+            Ok(stream) => stream.map(|stream| stream.id),
             Err(e) => {
                 error!("Error fetching stream id: {}", e);
                 None
             }
         }
+    }
+
+    fn cached_stream(
+        (id, inbound, outbound, accepts_peer_syn): (i64, Option<i64>, Option<i64>, bool),
+    ) -> CachedStream {
+        CachedStream {
+            id: id as usize,
+            inbound_syn: inbound.and_then(|seq| u32::try_from(seq).ok()),
+            outbound_syn: outbound.and_then(|seq| u32::try_from(seq).ok()),
+            accepts_peer_syn,
+        }
+    }
+
+    pub(crate) async fn get_active_stream(
+        &self,
+        src_ip: &str,
+        src_port: u16,
+        dst_ip: &str,
+        dst_port: u16,
+        protocol: &Protocol,
+        agent_id: &str,
+    ) -> Result<Option<CachedStream>, Error> {
+        let src_ip: IpAddr = src_ip.parse().map_err(std::io::Error::other)?;
+        let dst_ip: IpAddr = dst_ip.parse().map_err(std::io::Error::other)?;
+        let protocol: &'static str = protocol.into();
+
+        // Never revive an older active row after the newest generation has closed.
+        let row = sqlx::query_as(
+            "SELECT id, tcp_syn_inbound, tcp_syn_outbound, false FROM (
+                SELECT id, active, tcp_syn_inbound, tcp_syn_outbound FROM stream
+                WHERE src_ip = $1 AND src_port = $2 AND dst_ip = $3 AND dst_port = $4
+                  AND protocol = $5 AND agent_id = $6
+                ORDER BY id DESC LIMIT 1
+             ) latest WHERE active",
+        )
+        .bind(src_ip)
+        .bind(i32::from(src_port))
+        .bind(dst_ip)
+        .bind(i32::from(dst_port))
+        .bind(protocol)
+        .bind(agent_id)
+        .fetch_optional(&self.pgpool)
+        .await?;
+        Ok(row.map(Self::cached_stream))
+    }
+
+    /// Resolve a TCP generation boundary in one round trip. A known fresh
+    /// SYN skips the historical lookup. A cold SYN or crossing peer SYN
+    /// can rejoin only the latest active generation. A cold FIN creates no row.
+    pub(crate) async fn tcp_generation(
+        &self,
+        tuple: &(String, u16, String, u16),
+        agent_id: &str,
+        opening: Option<(PendingSyn, usize, i64)>,
+    ) -> Result<Option<CachedStream>, Error> {
+        let (src_ip, src_port, dst_ip, dst_port) = tuple;
+        let src_ip: IpAddr = src_ip.parse().map_err(std::io::Error::other)?;
+        let dst_ip: IpAddr = dst_ip.parse().map_err(std::io::Error::other)?;
+        let (service, timestamp, inbound, outbound, lookup) = match opening {
+            Some((syn, service, time)) => {
+                let seq = Some(i64::from(syn.sequence));
+                let (inbound, outbound) = match syn.direction {
+                    Direction::Inbound => (seq, None),
+                    Direction::Outbound => (None, seq),
+                };
+                (
+                    Some(service as i64),
+                    Some(time),
+                    inbound,
+                    outbound,
+                    syn.lookup,
+                )
+            }
+            None => (None, None, None, None, SynLookup::Cold),
+        };
+
+        // Take all locks before touching rows, in the same primary-key order
+        // as batch statistics and deferred close updates. Retire only rows
+        // outside the handshake selected for reuse in this statement.
+        let row = sqlx::query_as(
+            "WITH locked AS MATERIALIZED (
+                SELECT id, packet_count, segment_index, tcp_syn_inbound, tcp_syn_outbound
+                FROM stream WHERE $10 AND active AND protocol = 'TCP' AND agent_id = $5
+                  AND src_ip = $1 AND src_port = $2 AND dst_ip = $3 AND dst_port = $4
+                ORDER BY id FOR NO KEY UPDATE
+             ), latest AS MATERIALIZED (
+                SELECT id FROM stream WHERE $10 AND protocol = 'TCP' AND agent_id = $5
+                  AND src_ip = $1 AND src_port = $2 AND dst_ip = $3 AND dst_port = $4
+                ORDER BY id DESC LIMIT 1
+             ), matching AS MATERIALIZED (
+                SELECT l.id FROM locked l JOIN latest USING (id)
+                WHERE l.tcp_syn_inbound = $8 OR l.tcp_syn_outbound = $9
+                   OR ($11 AND l.packet_count = 0 AND l.segment_index = 1 AND (
+                        ($8 IS NOT NULL AND l.tcp_syn_inbound IS NULL AND l.tcp_syn_outbound IS NOT NULL)
+                     OR ($9 IS NOT NULL AND l.tcp_syn_outbound IS NULL AND l.tcp_syn_inbound IS NOT NULL)))
+             ), retained AS (
+                UPDATE stream s SET tcp_syn_inbound = COALESCE(s.tcp_syn_inbound, $8),
+                                    tcp_syn_outbound = COALESCE(s.tcp_syn_outbound, $9)
+                FROM matching WHERE s.id = matching.id
+                RETURNING s.id, s.tcp_syn_inbound, s.tcp_syn_outbound
+             ), retired AS (
+                UPDATE stream s SET active = false FROM locked
+                WHERE s.id = locked.id AND NOT EXISTS (SELECT 1 FROM matching WHERE matching.id = s.id)
+                RETURNING s.id
+             ), opened AS (
+                INSERT INTO stream (src_ip, src_port, dst_ip, dst_port, protocol, agent_id,
+                                    active, service_id, first_packet_time, tcp_syn_inbound, tcp_syn_outbound)
+                SELECT $1, $2, $3, $4, 'TCP', $5, true, $6, $7, $8, $9
+                WHERE $6::bigint IS NOT NULL AND NOT EXISTS (SELECT 1 FROM matching)
+                RETURNING id, tcp_syn_inbound, tcp_syn_outbound
+             )
+             SELECT retained.*, false FROM retained UNION ALL SELECT opened.*, true FROM opened
+             UNION ALL SELECT retired.id, NULL::bigint, NULL::bigint, false FROM retired JOIN latest USING (id)
+                       WHERE $6 IS NULL",
+        )
+        .bind(src_ip).bind(i32::from(*src_port)).bind(dst_ip).bind(i32::from(*dst_port))
+        .bind(agent_id).bind(service).bind(timestamp).bind(inbound).bind(outbound).bind(lookup != SynLookup::New).bind(lookup == SynLookup::Crossing)
+        .fetch_optional(&self.pgpool).await?;
+        Ok(row.map(Self::cached_stream))
     }
 
     /// `continuation_of` is the row the new one continues (newer points at
@@ -1315,14 +1417,14 @@ impl DB {
         // Guarded close: only a still-starred segment is finalized. The
         // archive worker finishes its saved copy; retention_state stays
         // 'archiving' until the drain completes.
-        let closed = sqlx::query_scalar::<_, (i64, i32)>(
+        let closed = sqlx::query_as::<_, (i64, i32, Option<i64>, Option<i64>)>(
             "UPDATE stream SET active = false WHERE id = $1 AND favorite = true
-             RETURNING id, segment_index",
+             RETURNING id, segment_index, tcp_syn_inbound, tcp_syn_outbound",
         )
         .bind(old_stream_id as i64)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((old_id, segment_index)) = closed else {
+        let Some((old_id, segment_index, inbound_syn, outbound_syn)) = closed else {
             tx.commit().await?;
             return Ok(None);
         };
@@ -1331,8 +1433,8 @@ impl DB {
             r#"
             INSERT INTO stream (src_ip, src_port, dst_ip, dst_port, protocol, active,
                                 service_id, first_packet_time, agent_id,
-                                continuation_of, segment_index)
-            VALUES ($1, $2, $3, $4, $5, true, $6, $7, $8, $9, $10)
+                                continuation_of, segment_index, tcp_syn_inbound, tcp_syn_outbound)
+            VALUES ($1, $2, $3, $4, $5, true, $6, $7, $8, $9, $10, $11, $12)
             RETURNING id
             "#,
         )
@@ -1346,6 +1448,8 @@ impl DB {
         .bind(agent_id)
         .bind(old_id)
         .bind(segment_index + 1)
+        .bind(inbound_syn)
+        .bind(outbound_syn)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;

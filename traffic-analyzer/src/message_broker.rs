@@ -1,21 +1,26 @@
 use anyhow::{Context, Result};
 use async_nats::{Client, ConnectOptions};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use log::{error, info, trace};
 use prost::Message as _;
+use std::collections::hash_map::RandomState;
+use std::future::Future;
+use std::hash::BuildHasher;
 use std::net::IpAddr;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tokio::sync::Semaphore;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task;
 
 use crate::batch_flusher::ShardedBatchSender;
+use crate::cache::streams::FlowKey;
 use crate::cache::Cache;
 use crate::configuration::ApplicationConfig;
 use crate::db::DB;
-use crate::ethernet::parse_packet;
+use crate::ethernet::{parse_packet, PacketInfo};
 use crate::metrics;
-use crate::process_packet::{PacketContext, PacketProcessor};
+use crate::process_packet::PacketProcessor;
 use crate::wire::{PacketBatch, WireRawPacket};
 
 // One NATS message carries a BATCH of packets (agent batches up to K packets or ~10 ms, whichever first)
@@ -64,6 +69,24 @@ pub async fn create_consumer(config: &ApplicationConfig) -> Result<Client> {
     Ok(client)
 }
 
+async fn run_packet_worker<T, F: Future<Output = std::io::Result<()>>>(
+    mut receiver: mpsc::Receiver<T>,
+    mut process: impl FnMut(T) -> F,
+) {
+    while let Some(packet) = receiver.recv().await {
+        // A fault belongs to this packet. Preserve the queued work and keep
+        // the subscriber running when a decoder or filter unwinds.
+        match AssertUnwindSafe(async { process(packet).await })
+            .catch_unwind()
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => error!("Error processing packet: {}", e),
+            Err(_) => error!("Packet processing panicked; continuing with the next packet"),
+        }
+    }
+}
+
 pub async fn consume_raw_packets(
     client: Client,
     cache: Arc<Cache>,
@@ -77,7 +100,7 @@ pub async fn consume_raw_packets(
     let mut subscriber = client.subscribe(subject.clone()).await?;
     info!("Starting to consume packets from topic {}", &subject);
 
-    let concurrency = config.analyzer_concurrency;
+    let concurrency = config.analyzer_concurrency.max(1);
     let packet_processor = Arc::new(PacketProcessor::new(
         cache.clone(),
         config,
@@ -87,13 +110,34 @@ pub async fn consume_raw_packets(
     ));
     let semaphore = Arc::new(Semaphore::new(concurrency));
 
+    // Route in broker order before spawning any per-flow work. The permit
+    // bounds all queued and running packets across the workers together.
+    let hash_builder = RandomState::new();
+    let mut lanes = Vec::with_capacity(concurrency);
+    let mut workers = Vec::with_capacity(concurrency);
+    for _ in 0..concurrency {
+        let (sender, receiver) =
+            mpsc::channel::<(PacketInfo, FlowKey, IpAddr, OwnedSemaphorePermit)>(concurrency);
+        lanes.push(sender);
+        let processor = packet_processor.clone();
+        workers.push(task::spawn(async move {
+            let processor = &*processor;
+            run_packet_worker(receiver, |item| async move {
+                let (packet, key, machine_ip, _permit) = item;
+                processor
+                    .process_flow_packet(packet, &key, machine_ip)
+                    .await
+            })
+            .await;
+        }));
+    }
+
     while let Some(message) = subscriber.next().await {
-        // Get payload and clone it so it can live in a separate task
-        let payload = message.payload.to_vec();
+        let payload = &message.payload;
 
         // Unpack the versioned batch envelope
         // Malformed or skewed messages error and drop one batch.
-        let batch: DecodedBatch = match decode_raw_packet_batch(&payload) {
+        let batch: DecodedBatch = match decode_raw_packet_batch(payload) {
             Ok(p) => p,
             Err(e) => {
                 error!(
@@ -132,42 +176,80 @@ pub async fn consume_raw_packets(
             batch.agent_id
         );
 
-        for packet in batch.packets {
-            // Processing packet in a separate task with cloned data
-            let processor_clone = packet_processor.clone();
-            let context = PacketContext {
-                agent_id: batch.agent_id.clone(),
-                machine_ip,
-            };
-            let permit = semaphore.clone().acquire_owned().await.unwrap();
-            task::spawn(async move {
-                trace!(
-                    "Processing packet of size {} bytes: {:?}",
-                    packet.2.len(),
-                    packet.2
-                );
-                // packet.0 = usec, packet.1 = sec
-                let parsed_packet = parse_packet((packet.0 as u64, packet.1 as u64), packet.2);
-
-                if let Some(packet) = parsed_packet {
-                    processor_clone
-                        .process_packet(packet, &context)
-                        .await
-                        .unwrap_or_else(|e| {
-                            error!("Error processing packet: {}", e);
-                        });
+        let agent_id: Arc<str> = batch.agent_id.into();
+        for raw in batch.packets {
+            trace!(
+                "Processing packet of size {} bytes: {:?}",
+                raw.2.len(),
+                raw.2
+            );
+            let packet = match catch_unwind(|| parse_packet((raw.0 as u64, raw.1 as u64), raw.2)) {
+                Ok(Some(packet)) => packet,
+                Ok(None) => continue,
+                Err(_) => {
+                    error!("Packet parsing panicked; continuing with the next packet");
+                    continue;
                 }
-                drop(permit);
-            });
+            };
+            let key = FlowKey::new(&packet, agent_id.clone());
+            let lane = hash_builder.hash_one(&key) as usize % lanes.len();
+            let permit = semaphore.clone().acquire_owned().await?;
+            lanes[lane]
+                .send((packet, key, machine_ip, permit))
+                .await
+                .map_err(|_| anyhow::anyhow!("packet worker stopped"))?;
         }
     }
 
+    drop(lanes);
+    for worker in workers {
+        worker.await?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn worker_preserves_fifo_across_a_failed_item() {
+        let (tx, rx) = mpsc::channel(4);
+        for value in 0..4 {
+            tx.send(value).await.unwrap();
+        }
+        drop(tx);
+        let finished = std::sync::Mutex::new(Vec::new());
+        let ready = tokio::sync::Notify::new();
+        let release = tokio::sync::Notify::new();
+        let (seen, waiting, gate) = (&finished, &ready, &release);
+        let lane = run_packet_worker(rx, |value| async move {
+            if value == 0 {
+                waiting.notify_one();
+                gate.notified().await;
+            }
+            match value {
+                1 => panic!("simulated processing failure"),
+                2 => return Err(std::io::Error::other("simulated error")),
+                _ => seen.lock().unwrap().push(value),
+            }
+            Ok(())
+        });
+        let (other_tx, other_rx) = mpsc::channel(1);
+        other_tx.send(()).await.unwrap();
+        drop(other_tx);
+        let other_lane = run_packet_worker(other_rx, |()| async {
+            ready.notified().await;
+            release.notify_one();
+            Ok(())
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(lane, other_lane);
+        })
+        .await
+        .unwrap();
+        assert_eq!(finished.into_inner().unwrap(), [0, 3]);
+    }
 
     fn batch_bytes(version: u32, packets: Vec<WireRawPacket>) -> Vec<u8> {
         PacketBatch {

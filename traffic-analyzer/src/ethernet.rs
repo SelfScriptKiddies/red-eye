@@ -12,7 +12,7 @@ use pnet::packet::{
 use std::net::IpAddr;
 use strum_macros::IntoStaticStr;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoStaticStr)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, IntoStaticStr)]
 pub enum Protocol {
     TCP,
     UDP,
@@ -43,6 +43,8 @@ pub struct PacketInfo {
     pub ip_version: IpVersion,
     pub stream_id: Option<usize>,
     pub tcp_flags: TcpFlagsBits,
+    pub tcp_sequence: u32,
+    pub tcp_acknowledgement: u32,
     /// IPv4 TTL or IPv6 hop limit: needed per packet for filters and
     /// storage, so it is read once here during the IP parse.
     pub ttl: u8,
@@ -54,6 +56,10 @@ pub struct PacketInfo {
 /// (direction normalization maps both directions onto the same tuple key).
 pub fn tcp_is_new_connection_syn(flags: TcpFlagsBits) -> bool {
     (flags & TcpFlags::SYN != 0) && (flags & TcpFlags::ACK == 0)
+}
+
+pub fn tcp_is_syn_ack(flags: TcpFlagsBits) -> bool {
+    flags & (TcpFlags::SYN | TcpFlags::ACK) == (TcpFlags::SYN | TcpFlags::ACK)
 }
 
 /// FIN or RST closes (or aborts) a TCP connection. Either direction of
@@ -189,13 +195,9 @@ fn process_tcp_packet(
         let payload = tcp_packet.payload().to_vec();
         let flags = tcp_packet.get_flags();
 
-        // Data packets always pass through. Control packets (plain SYN that
-        // opens a connection, FIN/RST that closes one) pass even without
-        // payload so the stream lifecycle can observe them; the processor
-        // drops them before the data path. Pure ACKs, SYN+ACK and other
-        // empty non-control packets are still skipped (same behavior as
-        // before this existed).
-        let is_control = tcp_is_new_connection_syn(flags) || tcp_is_connection_close(flags);
+        // Opening, handshake replies and closes reach the lifecycle even
+        // without payload. Empty plain ACKs have no lifecycle work.
+        let is_control = flags & TcpFlags::SYN != 0 || tcp_is_connection_close(flags);
 
         if !payload.is_empty() || is_control {
             return Some(PacketInfo {
@@ -210,6 +212,8 @@ fn process_tcp_packet(
                 ip_version: ip_version,
                 stream_id: None,
                 tcp_flags: flags,
+                tcp_sequence: tcp_packet.get_sequence(),
+                tcp_acknowledgement: tcp_packet.get_acknowledgement(),
                 ttl,
             });
         }
@@ -247,6 +251,8 @@ fn process_udp_packet(
                 ip_version: ip_version,
                 stream_id: None,
                 tcp_flags: 0,
+                tcp_sequence: 0,
+                tcp_acknowledgement: 0,
                 ttl,
             });
         }
@@ -322,6 +328,7 @@ mod tests {
             tcp.set_destination(80);
             tcp.set_data_offset(5);
             tcp.set_flags(flags);
+            tcp.set_acknowledgement(43);
             buf
         };
 
@@ -331,6 +338,10 @@ mod tests {
         assert_eq!(syn.tcp_flags, 0x02);
         assert!(tcp_is_new_connection_syn(syn.tcp_flags));
         assert!(syn.payload.is_empty());
+
+        let reply = parse_packet((0, 1_700_000_000), build(0x12)).expect("handshake reply");
+        assert!(tcp_is_syn_ack(reply.tcp_flags));
+        assert_eq!(reply.tcp_acknowledgement, 43);
 
         // FIN+ACK, no payload -> emitted
         let fin = parse_packet((0, 1_700_000_000), build(0x11)).expect("FIN+ACK must be parsed");
