@@ -7,3 +7,7 @@ scrape_configs:
     static_configs:
       - targets: ['backend:8000']
     metrics_path: /metrics
+  - job_name: 'red-eye-analyzer'
+    static_configs:
+      - targets: ['traffic-analyzer:8002']
+    metrics_path: /metrics

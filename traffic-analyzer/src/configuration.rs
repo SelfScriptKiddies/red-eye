@@ -29,6 +29,18 @@ pub struct ApplicationConfig {
     )]
     pub nats_info_subject: String,
 
+    #[source(
+        clap(
+            long = "metrics-bind",
+            help = "Address to serve metrics on",
+            help_heading = "Metrics"
+        ),
+        env = "METRICS_BIND",
+        config = "metrics.bind",
+        default = "0.0.0.0:8002"
+    )]
+    pub metrics_bind: String,
+
     /// Database config
     #[source(
         clap(
@@ -197,7 +209,7 @@ pub struct ApplicationConfig {
         ),
         env = "CACHE_EVICTION_INTERVAL_SECS",
         config = "cache.eviction_interval_secs",
-        default = 30
+        default = 10
     )]
     pub cache_eviction_interval_secs: u64,
 

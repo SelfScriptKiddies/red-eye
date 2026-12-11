@@ -474,6 +474,32 @@ pub async fn run() {
 
     let cache = Arc::new(cache::Cache::new(config.cache_stream_ttl_secs));
 
+    metrics::spawn_metrics_listener(config.metrics_bind.clone(), cache.streams.clone());
+
+    // Pending handshakes hold no row, so a flood cannot be reaped by rows.
+    tokio::spawn({
+        let cache = cache.clone();
+        async move {
+            let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(1));
+            loop {
+                interval.tick().await;
+                let (expired, example) = cache.streams.expire_pending(std::time::Instant::now());
+                if expired > 0 {
+                    let total = crate::metrics::TCP_HANDSHAKE_TIMEOUTS
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    crate::metrics::rate_limited_log("tcp-handshake-timeouts", total, || {
+                        match &example {
+                            Some(key) => {
+                                format!("{} handshake(s) expired, e.g. {}", expired, key.describe())
+                            }
+                            None => format!("{} handshake(s) expired", expired),
+                        }
+                    });
+                }
+            }
+        }
+    });
+
     // Periodic eviction of expired stream mappings
     tokio::spawn({
         let cache = cache.clone();

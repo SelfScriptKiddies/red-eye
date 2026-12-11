@@ -195,13 +195,22 @@ impl DB {
     }
 
     fn cached_stream(
-        (id, inbound, outbound, accepts_peer_syn): (i64, Option<i64>, Option<i64>, bool),
+        (id, inbound, outbound, opened): (i64, Option<i64>, Option<i64>, bool),
     ) -> CachedStream {
-        CachedStream {
-            id: id as usize,
-            inbound_syn: inbound.and_then(|seq| u32::try_from(seq).ok()),
-            outbound_syn: outbound.and_then(|seq| u32::try_from(seq).ok()),
-            accepts_peer_syn,
+        let id = id as usize;
+        let inbound = inbound.and_then(|seq| u32::try_from(seq).ok());
+        let outbound = outbound.and_then(|seq| u32::try_from(seq).ok());
+        if opened {
+            CachedStream::opened(id, inbound, outbound)
+        } else {
+            CachedStream {
+                id,
+                inbound_syn: inbound,
+                outbound_syn: outbound,
+                accepts_peer_syn: false,
+                opened_at: None,
+                closed: false,
+            }
         }
     }
 
@@ -238,35 +247,20 @@ impl DB {
         Ok(row.map(Self::cached_stream))
     }
 
-    /// Resolve a TCP generation boundary in one round trip. A known fresh
-    /// SYN skips the historical lookup. A cold SYN or crossing peer SYN
-    /// can rejoin only the latest active generation. A cold FIN creates no row.
-    pub(crate) async fn tcp_generation(
+    /// Open a generation for a completed handshake in one round trip.
+    /// Cold lookups retire older rows; crossing may keep the latest; new defers.
+    pub(crate) async fn open_generation(
         &self,
         tuple: &(String, u16, String, u16),
         agent_id: &str,
-        opening: Option<(PendingSyn, usize, i64)>,
-    ) -> Result<Option<CachedStream>, Error> {
+        syn: &PendingSyn,
+        service: usize,
+    ) -> Result<CachedStream, Error> {
         let (src_ip, src_port, dst_ip, dst_port) = tuple;
         let src_ip: IpAddr = src_ip.parse().map_err(std::io::Error::other)?;
         let dst_ip: IpAddr = dst_ip.parse().map_err(std::io::Error::other)?;
-        let (service, timestamp, inbound, outbound, lookup) = match opening {
-            Some((syn, service, time)) => {
-                let seq = Some(i64::from(syn.sequence));
-                let (inbound, outbound) = match syn.direction {
-                    Direction::Inbound => (seq, None),
-                    Direction::Outbound => (None, seq),
-                };
-                (
-                    Some(service as i64),
-                    Some(time),
-                    inbound,
-                    outbound,
-                    syn.lookup,
-                )
-            }
-            None => (None, None, None, None, SynLookup::Cold),
-        };
+        let inbound = syn.inbound_syn.map(i64::from);
+        let outbound = syn.outbound_syn.map(i64::from);
 
         // Take all locks before touching rows, in the same primary-key order
         // as batch statistics and deferred close updates. Retire only rows
@@ -303,14 +297,12 @@ impl DB {
                 WHERE $6::bigint IS NOT NULL AND NOT EXISTS (SELECT 1 FROM matching)
                 RETURNING id, tcp_syn_inbound, tcp_syn_outbound
              )
-             SELECT retained.*, false FROM retained UNION ALL SELECT opened.*, true FROM opened
-             UNION ALL SELECT retired.id, NULL::bigint, NULL::bigint, false FROM retired JOIN latest USING (id)
-                       WHERE $6 IS NULL",
+             SELECT retained.*, false FROM retained UNION ALL SELECT opened.*, true FROM opened",
         )
         .bind(src_ip).bind(i32::from(*src_port)).bind(dst_ip).bind(i32::from(*dst_port))
-        .bind(agent_id).bind(service).bind(timestamp).bind(inbound).bind(outbound).bind(lookup != SynLookup::New).bind(lookup == SynLookup::Crossing)
-        .fetch_optional(&self.pgpool).await?;
-        Ok(row.map(Self::cached_stream))
+        .bind(agent_id).bind(Some(service as i64)).bind(syn.first_packet_time).bind(inbound).bind(outbound).bind(syn.lookup != SynLookup::New).bind(syn.lookup == SynLookup::Crossing)
+        .fetch_one(&self.pgpool).await?;
+        Ok(Self::cached_stream(row))
     }
 
     /// `continuation_of` is the row the new one continues (newer points at
