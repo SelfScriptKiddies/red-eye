@@ -71,9 +71,8 @@ impl ProxyRuleSpec {
                 mode,
                 ca_cert_path: tls_certs.ca_cert_path.clone(),
                 ca_key_path: tls_certs.ca_key_path.clone(),
-                // The proxy fronts a service on this host: it ships with a
-                // self-signed or private certificate, and without trust the
-                // service is unreachable through the proxy.
+                // The proxied service ships with a private certificate: without
+                // this trust the service is unreachable through the proxy.
                 upstream_trust: UpstreamTrust::AnyCertificate,
             })
         });
